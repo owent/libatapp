@@ -5707,7 +5707,7 @@ int app::send_last_command(ev_loop_t *ev_loop) {
   // step 2. connect failed return error code
   FWLOGDEBUG("start to connect to {}", use_addr.address);
   atbus::endpoint *ep = nullptr;
-  const bool is_sync_channel = use_addr.scheme == "shm";
+  const bool is_sync_channel = 0 == UTIL_STRFUNC_STRCASE_CMP("shm", use_addr.scheme.c_str());
   atbus::connection::ptr_t command_connection;
   if (is_sync_channel) {
     // preallocate endpoint when using shared memory channel, because this channel can not be connected without endpoint
@@ -5724,7 +5724,7 @@ int app::send_last_command(ev_loop_t *ev_loop) {
       ep = new_ep.get();
     }
 #ifdef ATBUS_MACRO_AUDP_V1
-  } else if (use_addr.scheme == "audp") {
+  } else if (0 == UTIL_STRFUNC_STRCASE_CMP("audp", use_addr.scheme.c_str())) {
     atbus::channel::io_stream_udp_connect_options dial;
     dial.expected_bus_id = conf_.id;
     ret = bus_node_->connect_audp(use_addr.address, dial, command_connection);

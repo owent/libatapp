@@ -7,6 +7,10 @@
 #include <string/string_format.h>
 #include "detail/libatbus_config.h"
 
+#ifdef ATBUS_MACRO_AUDP_V1
+#  include <common/string_oprs.h>
+#endif
+
 #if defined(ATFRAMEWORK_UTILS_ENABLE_FMTLIB) && ATFRAMEWORK_UTILS_ENABLE_FMTLIB
 #  include <fmt/chrono.h>
 #endif
@@ -1515,7 +1519,7 @@ int32_t atapp_connector_atbus::on_start_connect_to_same_or_other_upstream_peer(
   }
   int res;
 #ifdef ATBUS_MACRO_AUDP_V1
-  if (proxy_addr.scheme == "audp") {
+  if (0 == UTIL_STRFUNC_STRCASE_CMP("audp", proxy_addr.scheme.c_str())) {
     atbus::channel::io_stream_udp_connect_options options;
     options.expected_bus_id = connect_to_proxy_bus_id;
     atbus::connection::ptr_t pending;
