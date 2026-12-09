@@ -241,7 +241,9 @@ jobs:
         with:
           path: |
             third_party/install
-          key: ${{ runner.os }}-asan-${{ matrix.cc }}-${{ matrix.ssl }}-${{ hashFiles('.github/.cache-key') }}
+          # Include the CI script in the key: it selects third-party build flags (e.g. protobuf
+          # shared/static, crypto backend), so flag changes must not reuse a prefix cached with different flags
+          key: ${{ runner.os }}-asan-${{ matrix.cc }}-${{ matrix.ssl }}-${{ hashFiles('.github/.cache-key', 'ci/do_ci.sh') }}
       - name: Prepare third-party packages
         if: steps.cache-asan.outputs.cache-hit != 'true'
         shell: bash
@@ -256,7 +258,7 @@ jobs:
         with:
           path: |
             third_party/install
-          key: ${{ runner.os }}-asan-${{ matrix.cc }}-${{ matrix.ssl }}-${{ hashFiles('.github/.cache-key') }}
+          key: ${{ runner.os }}-asan-${{ matrix.cc }}-${{ matrix.ssl }}-${{ hashFiles('.github/.cache-key', 'ci/do_ci.sh') }}
       - name: Build & Test with ASan
         shell: bash
         env:

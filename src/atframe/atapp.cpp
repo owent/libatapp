@@ -3206,8 +3206,8 @@ void app::run_ev_loop(int run_mode) {
 
 #ifdef ATBUS_MACRO_AUDP_V1
       // A stop command's reliable response may still be waiting for its ACK.
-      if (check_flag(flag_t::kStopped) && !check_flag(flag_t::kTimeout) && tick_timer_.timeout_timer && bus_node_ &&
-          bus_node_->has_pending_audp_send()) {
+      if (check_flag(flag_t::kStopped) && !check_flag(flag_t::kTimeout) && tick_timer_.timeout_timer != nullptr &&
+          bus_node_ != nullptr && bus_node_->has_pending_audp_send()) {
         set_flag(flag_t::kStopped, false);
       }
 #endif
@@ -5669,7 +5669,7 @@ int app::send_last_command(ev_loop_t *ev_loop) {
   }
 
   if (ev_loop_ == nullptr) {
-    ev_loop_ = ev_loop ? ev_loop : uv_default_loop();
+    ev_loop_ = ev_loop != nullptr ? ev_loop : uv_default_loop();
   }
   conf_.bus_conf.ev_loop = ev_loop_;
   uv_loop_configure(ev_loop_, UV_METRICS_IDLE_TIME);
@@ -5746,7 +5746,7 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     }
   });
 
-  if (!tick_timer_.timeout_timer) {
+  if (tick_timer_.timeout_timer == nullptr) {
     return EN_ATAPP_ERR_SETUP_TIMER;
   }
 
@@ -5763,7 +5763,7 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     if (check_flag(flag_t::kTimeout)) {
       break;
     }
-    ep = command_connection ? command_connection->get_binding() : bus_node_->get_endpoint(conf_.id);
+    ep = command_connection != nullptr ? command_connection->get_binding() : bus_node_->get_endpoint(conf_.id);
   }
 
   if (nullptr == ep) {
@@ -5789,26 +5789,26 @@ int app::send_last_command(ev_loop_t *ev_loop) {
       [&](const atbus::node &n, const atbus::endpoint *response_ep, const atbus::connection *conn, atbus::bus_id_t id,
           gsl::span<gsl::span<const unsigned char>> body, uint64_t sequence) {
         if (received || sequence != options.sequence || id != conf_.id ||
-            (command_connection && command_connection.get() != conn)) {
+            (command_connection != nullptr && command_connection.get() != conn)) {
           return 0;
         }
         received = true;
 #ifdef ATBUS_MACRO_AUDP_V1
-        if (command_connection) {
+        if (command_connection != nullptr) {
           command_result = command_connection->get_last_audp_command_result();
         }
 #endif
         return bus_evt_callback_on_custom_command_response(n, response_ep, conn, id, body, sequence);
       });
   auto clear_response = gsl::finally([this] {
-    if (bus_node_) {
+    if (bus_node_ != nullptr) {
       bus_node_->set_on_custom_command_response_handle({});
     }
   });
 
   FWLOGDEBUG("send command message to {:#x} with address = {}", ep->get_id(), use_addr.address);
 #ifdef ATBUS_MACRO_AUDP_V1
-  if (command_connection) {
+  if (command_connection != nullptr) {
     ret = bus_node_->send_custom_command(*command_connection, gsl::make_span(command_args), options);
   } else
 #endif
@@ -5824,8 +5824,9 @@ int app::send_last_command(ev_loop_t *ev_loop) {
   if (!is_sync_channel) {
     while (!received && !check_flag(flag_t::kTimeout)) {
       ep = bus_node_->get_endpoint(conf_.id);
-      if (!ep || !bus_node_->get_self_endpoint() || !bus_node_->get_self_endpoint()->get_data_connection(ep) ||
-          (command_connection && !command_connection->is_connected())) {
+      if (ep == nullptr || bus_node_->get_self_endpoint() == nullptr ||
+          bus_node_->get_self_endpoint()->get_data_connection(ep) == nullptr ||
+          (command_connection != nullptr && !command_connection->is_connected())) {
         break;
       }
       flag_guard_t in_callback_guard(*this, flag_t::kInCallback);
@@ -5834,7 +5835,7 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     ret = received ? command_result : EN_ATAPP_ERR_CONNECT_ATAPP_FAILED;
 #ifdef ATBUS_MACRO_AUDP_V1
     // Let final ACKs leave under the same command deadline.
-    while (received && command_connection && command_connection->has_pending_audp_send() &&
+    while (received && command_connection != nullptr && command_connection->has_pending_audp_send() &&
            !check_flag(flag_t::kTimeout)) {
       flag_guard_t in_callback_guard(*this, flag_t::kInCallback);
       uv_run(ev_loop_, UV_RUN_ONCE);

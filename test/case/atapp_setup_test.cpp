@@ -625,3 +625,80 @@ CASE_TEST(atapp_setup, atbus_isolation_configure_mapping) {
     CASE_EXPECT_TRUE(gw1.match_labels.empty());
   }
 }
+
+CASE_TEST(atapp_setup, send_last_command_custom_and_stop) {
+  std::string conf_path = get_atapp_setup_test_conf_path();
+  if (!atfw::util::file_system::is_exist(conf_path.c_str())) {
+    CASE_MSG_INFO() << CASE_MSG_FCOLOR(YELLOW) << conf_path << " not found, skip this test" << std::endl;
+    return;
+  }
+
+  uv_loop_t ev_loop;
+  uv_loop_init(&ev_loop);
+  {
+    atframework::atapp::app server_app;
+    std::string received_arg;
+    server_app.get_command_manager()->bind_cmd(
+        "echo-cmd", [&received_arg](atfw::util::cli::callback_param params) -> int {
+          if (params.get_params_number() > 0) {
+            received_arg = params[0]->to_cpp_string();
+          }
+          atframework::atapp::app::add_custom_command_rsp(params, std::string("echo-ok:") + received_arg);
+          return 0;
+        });
+
+    const char *start_args[] = {"server_app", "-c", conf_path.c_str(), "start"};
+    int start_ret = server_app.init(&ev_loop, 4, start_args, nullptr);
+    CASE_EXPECT_EQ(0, start_ret);
+    if (0 == start_ret) {
+      // 1. Custom command via send_last_command() over loopback TCP.
+      {
+        atframework::atapp::app cmd_app;
+        const char *cmd_args[] = {"cmd_app", "-c", conf_path.c_str(), "run", "echo-cmd", "hello-cmd"};
+        int cmd_ret = cmd_app.init(&ev_loop, 6, cmd_args, nullptr);
+        CASE_EXPECT_EQ(0, cmd_ret);
+        CASE_EXPECT_EQ(std::string("hello-cmd"), received_arg);
+        CASE_EXPECT_TRUE(cmd_app.get_bus_node() == nullptr);
+      }
+
+      // 2. Stop command via send_last_command() triggers graceful shutdown of server_app.
+      {
+        atframework::atapp::app stop_app;
+        const char *stop_args[] = {"stop_app", "-c", conf_path.c_str(), "stop"};
+        int stop_ret = stop_app.init(&ev_loop, 4, stop_args, nullptr);
+        CASE_EXPECT_EQ(0, stop_ret);
+        CASE_EXPECT_TRUE(stop_app.get_bus_node() == nullptr);
+      }
+
+      auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+      while (!server_app.is_closed() && std::chrono::steady_clock::now() < deadline) {
+        server_app.run_noblock();
+      }
+      CASE_EXPECT_TRUE(server_app.is_closed());
+    }
+  }
+
+  int finish_event = 128;
+  while (0 != uv_loop_alive(&ev_loop) && finish_event-- > 0) {
+    uv_run(&ev_loop, UV_RUN_NOWAIT);
+  }
+  CASE_EXPECT_EQ(0, uv_loop_close(&ev_loop));
+
+  // 3. After server_app has closed, send_last_command() returns EN_ATAPP_ERR_CONNECT_ATAPP_FAILED cleanly.
+  uv_loop_t fail_loop;
+  uv_loop_init(&fail_loop);
+  {
+    atframework::atapp::app fail_app;
+    const char *stop_args[] = {"fail_app", "-c", conf_path.c_str(), "stop"};
+    int fail_ret = fail_app.init(&fail_loop, 4, stop_args, nullptr);
+    CASE_EXPECT_EQ(atapp::EN_ATAPP_ERR_CONNECT_ATAPP_FAILED, fail_ret);
+    CASE_EXPECT_TRUE(fail_app.get_bus_node() == nullptr);
+  }
+  int fail_finish_event = 128;
+  while (0 != uv_loop_alive(&fail_loop) && fail_finish_event-- > 0) {
+    uv_run(&fail_loop, UV_RUN_NOWAIT);
+  }
+  CASE_EXPECT_EQ(0, uv_loop_close(&fail_loop));
+
+  WLOG_GETCAT(0)->clear_sinks();
+}
