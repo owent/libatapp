@@ -218,3 +218,49 @@ jobs:
           token: ${{secrets.CODECOV_TOKEN}} # not required for public repos
           fail_ci_if_error: true
           files: ${{ github.workspace }}/build_jobs_coverage/coverage.info
+  asan: # job id, can be any string
+    name: Linux ASan
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: clang
+            ssl: openssl
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Generate cache key
+        shell: bash
+        run: git submodule > '.github/.cache-key'
+      - name: Restore cached packages
+        id: cache-asan
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            third_party/install
+          key: ${{ runner.os }}-asan-${{ matrix.cc }}-${{ matrix.ssl }}-${{ hashFiles('.github/.cache-key') }}
+      - name: Prepare third-party packages
+        if: steps.cache-asan.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          USE_CC: ${{ matrix.cc }}
+          USE_SSL: ${{ matrix.ssl }}
+        run: |
+          bash ci/do_ci.sh asan.prepare ;
+      - name: Save cached packages
+        if: steps.cache-asan.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            third_party/install
+          key: ${{ runner.os }}-asan-${{ matrix.cc }}-${{ matrix.ssl }}-${{ hashFiles('.github/.cache-key') }}
+      - name: Build & Test with ASan
+        shell: bash
+        env:
+          USE_CC: ${{ matrix.cc }}
+          USE_SSL: ${{ matrix.ssl }}
+        run: |
+          bash ci/do_ci.sh asan.test ;

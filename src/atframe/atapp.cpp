@@ -223,6 +223,18 @@ static atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_TYPE convert_atbus_configure(
       return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1;
     case protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP521R1:
       return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP521R1;
+    case protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512:
+      return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512;
+    case protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768:
+      return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768;
+    case protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024:
+      return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024;
+    case protocol::ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768:
+      return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768;
+    case protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768:
+      return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768;
+    case protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024:
+      return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024;
     default:
       return atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_NONE;
   }
@@ -302,6 +314,26 @@ static void apply_atbus_configure(atbus::node::conf_t &to, const protocol::atbus
     }
   }
   to.overwrite_listen_path = from.overwrite_listen_path();
+#ifdef ATBUS_MACRO_AUDP_V1
+  const auto &audp = from.audp();
+  for (const auto &permission : audp.permissions()) {
+    if (permission.credential_index() < to.access_tokens.size()) {
+      to.audp_permissions.push_back({static_cast<size_t>(permission.credential_index()), permission.bus_id(),
+                                     permission.incoming(), permission.outgoing(), permission.commands()});
+    }
+  }
+  to.audp_max_udp = audp.max_udp();
+  to.audp_combined_registration = audp.combined_registration();
+  if (audp.has_supported_modes()) {
+    to.audp_supported_modes = audp.supported_modes();
+  }
+  if (audp.has_send_coalesce()) {
+    to.audp_send_coalesce = audp.send_coalesce();
+  }
+  if (audp.has_redundancy_ratio()) {
+    to.audp_redundancy_ratio = audp.redundancy_ratio();
+  }
+#endif
 
   protobuf_to_chrono_set_duration(to.first_idle_timeout, from.first_idle_timeout());
   protobuf_to_chrono_set_duration(to.ping_interval, from.ping_interval());
@@ -3172,6 +3204,13 @@ void app::run_ev_loop(int run_mode) {
         }
       }
 
+#ifdef ATBUS_MACRO_AUDP_V1
+      // A stop command's reliable response may still be waiting for its ACK.
+      if (check_flag(flag_t::kStopped) && !check_flag(flag_t::kTimeout) && tick_timer_.timeout_timer && bus_node_ &&
+          bus_node_->has_pending_audp_send()) {
+        set_flag(flag_t::kStopped, false);
+      }
+#endif
       // stop atbus after all module closed
       if (check_flag(flag_t::kStopped) && bus_node_ && ::atbus::node::state_t::kCreated != bus_node_->get_state() &&
           !bus_node_->check_flag(::atbus::node::flag_t::kShutdown)) {
@@ -5586,7 +5625,6 @@ int app::send_last_command(ev_loop_t *ev_loop) {
 
   // step 1. using the fastest way to connect to server
   int use_level = 0;
-  bool is_sync_channel = false;
   atbus::channel::channel_address_t use_addr;
 
   // 发送指令的节点必须加载和目标节点相同的配置，并且部署在同一机器上。所以scope、namespace、label等都是相同的
@@ -5596,14 +5634,17 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     make_address(conf_.origin.bus().listen(i), parsed_addr);
     int parsed_level = 0;
     if (0 == UTIL_STRFUNC_STRNCASE_CMP("shm", parsed_addr.scheme.c_str(), 3)) {
-      parsed_level = 5;
-      is_sync_channel = true;
+      parsed_level = 6;
     } else if (0 == UTIL_STRFUNC_STRNCASE_CMP("unix", parsed_addr.scheme.c_str(), 4) ||
                0 == UTIL_STRFUNC_STRNCASE_CMP("pipe", parsed_addr.scheme.c_str(), 4)) {
-      parsed_level = 4;
+      parsed_level = 5;
     } else if (0 == UTIL_STRFUNC_STRNCASE_CMP("atcp", parsed_addr.scheme.c_str(), 4) ||
                0 == UTIL_STRFUNC_STRNCASE_CMP("ipv6", parsed_addr.scheme.c_str(), 4)) {
+      parsed_level = 4;
+#ifdef ATBUS_MACRO_AUDP_V1
+    } else if (0 == UTIL_STRFUNC_STRNCASE_CMP("audp", parsed_addr.scheme.c_str(), 4)) {
       parsed_level = 3;
+#endif
     } else if (0 == UTIL_STRFUNC_STRNCASE_CMP("ipv4", parsed_addr.scheme.c_str(), 4)) {
       parsed_level = 2;
     } else if (0 == UTIL_STRFUNC_STRNCASE_CMP("dns", parsed_addr.scheme.c_str(), 3)) {
@@ -5612,9 +5653,8 @@ int app::send_last_command(ev_loop_t *ev_loop) {
 
     if (parsed_level > use_level) {
 #ifdef _WIN32
-      // On windows, shared memory must be load in the same directory, so use IOS first
-      // Use Global\\ prefix requires the SeCreateGlobalPrivilege privilege
-      if (5 == parsed_level && 0 != use_level) {
+      // Preserve the existing Windows preference for an already selected local stream.
+      if (parsed_level == 6 && use_level != 0) {
         continue;
       }
 #endif
@@ -5623,13 +5663,13 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     }
   }
 
-  if (0 == use_level) {
+  if (use_level <= 0) {
     FWLOGERROR("there is no available listener address to send command.");
     return EN_ATAPP_ERR_NO_AVAILABLE_ADDRESS;
   }
 
   if (ev_loop_ == nullptr) {
-    ev_loop_ = uv_default_loop();
+    ev_loop_ = ev_loop ? ev_loop : uv_default_loop();
   }
   conf_.bus_conf.ev_loop = ev_loop_;
   uv_loop_configure(ev_loop_, UV_METRICS_IDLE_TIME);
@@ -5654,6 +5694,10 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     return ret;
   }
 
+  auto close_command_node = gsl::finally([this] {
+    bus_node_->reset();
+    bus_node_.reset();
+  });
   ret = bus_node_->start();
   if (ret < 0) {
     FWLOGERROR("start bus node failed. ret: {}", ret);
@@ -5663,6 +5707,8 @@ int app::send_last_command(ev_loop_t *ev_loop) {
   // step 2. connect failed return error code
   FWLOGDEBUG("start to connect to {}", use_addr.address);
   atbus::endpoint *ep = nullptr;
+  const bool is_sync_channel = use_addr.scheme == "shm";
+  atbus::connection::ptr_t command_connection;
   if (is_sync_channel) {
     // preallocate endpoint when using shared memory channel, because this channel can not be connected without endpoint
     atbus::endpoint::ptr_t new_ep =
@@ -5677,6 +5723,12 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     if (ret >= 0) {
       ep = new_ep.get();
     }
+#ifdef ATBUS_MACRO_AUDP_V1
+  } else if (use_addr.scheme == "audp") {
+    atbus::channel::io_stream_udp_connect_options dial;
+    dial.expected_bus_id = conf_.id;
+    ret = bus_node_->connect_audp(use_addr.address, dial, command_connection);
+#endif
   } else {
     ret = bus_node_->connect(use_addr.address);
   }
@@ -5694,6 +5746,10 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     }
   });
 
+  if (!tick_timer_.timeout_timer) {
+    return EN_ATAPP_ERR_SETUP_TIMER;
+  }
+
   // step 4. waiting for connect success
   while (nullptr == ep) {
     // If there is no connection timer, it means connecting is arleady failed.
@@ -5702,12 +5758,12 @@ int app::send_last_command(ev_loop_t *ev_loop) {
     }
 
     flag_guard_t in_callback_guard(*this, flag_t::kInCallback);
-    uv_run(ev_loop, UV_RUN_ONCE);
+    uv_run(ev_loop_, UV_RUN_ONCE);
 
     if (check_flag(flag_t::kTimeout)) {
       break;
     }
-    ep = bus_node_->get_endpoint(conf_.id);
+    ep = command_connection ? command_connection->get_binding() : bus_node_->get_endpoint(conf_.id);
   }
 
   if (nullptr == ep) {
@@ -5726,15 +5782,39 @@ int app::send_last_command(ev_loop_t *ev_loop) {
         reinterpret_cast<const unsigned char *>(last_command_[i].data()), last_command_[i].size()));
   }
 
-  bus_node_->set_on_custom_command_response_handle([this](const atbus::node &n, const atbus::endpoint *response_ep,
-                                                          const atbus::connection *conn, atbus::bus_id_t bus_id,
-                                                          gsl::span<gsl::span<const unsigned char>> response_body,
-                                                          uint64_t sequence) -> int {
-    return this->bus_evt_callback_on_custom_command_response(n, response_ep, conn, bus_id, response_body, sequence);
+  atbus::node::send_data_options_t options;
+  bool received = false;
+  int command_result = 0;
+  bus_node_->set_on_custom_command_response_handle(
+      [&](const atbus::node &n, const atbus::endpoint *response_ep, const atbus::connection *conn, atbus::bus_id_t id,
+          gsl::span<gsl::span<const unsigned char>> body, uint64_t sequence) {
+        if (received || sequence != options.sequence || id != conf_.id ||
+            (command_connection && command_connection.get() != conn)) {
+          return 0;
+        }
+        received = true;
+#ifdef ATBUS_MACRO_AUDP_V1
+        if (command_connection) {
+          command_result = command_connection->get_last_audp_command_result();
+        }
+#endif
+        return bus_evt_callback_on_custom_command_response(n, response_ep, conn, id, body, sequence);
+      });
+  auto clear_response = gsl::finally([this] {
+    if (bus_node_) {
+      bus_node_->set_on_custom_command_response_handle({});
+    }
   });
 
   FWLOGDEBUG("send command message to {:#x} with address = {}", ep->get_id(), use_addr.address);
-  ret = bus_node_->send_custom_command(ep->get_id(), gsl::make_span(command_args));
+#ifdef ATBUS_MACRO_AUDP_V1
+  if (command_connection) {
+    ret = bus_node_->send_custom_command(*command_connection, gsl::make_span(command_args), options);
+  } else
+#endif
+  {
+    ret = bus_node_->send_custom_command(ep->get_id(), gsl::make_span(command_args), options);
+  }
   if (ret < 0) {
     FWLOGERROR("send command failed. ret: {}", ret);
     return ret;
@@ -5742,42 +5822,27 @@ int app::send_last_command(ev_loop_t *ev_loop) {
 
   // step 6. waiting for send done(for shm, no need to wait, for io_stream fd, waiting write callback)
   if (!is_sync_channel) {
-    uint64_t before_count = stats_.receive_custom_command_reponse_count;
-    do {
-      if (before_count != stats_.receive_custom_command_reponse_count) {
-        break;
-      }
-
-      flag_guard_t in_callback_guard(*this, flag_t::kInCallback);
-      uv_run(ev_loop, UV_RUN_ONCE);
-      if (check_flag(flag_t::kTimeout)) {
-        FWLOGERROR("send command or receive response timeout");
-        ret = -1;
-        break;
-      }
-
+    while (!received && !check_flag(flag_t::kTimeout)) {
       ep = bus_node_->get_endpoint(conf_.id);
-      if (nullptr == ep) {
-        FWLOGERROR("send command but endpoint is reset without any response");
+      if (!ep || !bus_node_->get_self_endpoint() || !bus_node_->get_self_endpoint()->get_data_connection(ep) ||
+          (command_connection && !command_connection->is_connected())) {
         break;
       }
-
-      if (nullptr == bus_node_->get_self_endpoint()) {
-        FWLOGERROR("send command but closing without any response");
-        break;
-      }
-
-      if (nullptr == bus_node_->get_self_endpoint()->get_data_connection(ep)) {
-        FWLOGERROR("send command but connection is reset without any response");
-        break;
-      }
-    } while (true);
+      flag_guard_t in_callback_guard(*this, flag_t::kInCallback);
+      uv_run(ev_loop_, UV_RUN_ONCE);
+    }
+    ret = received ? command_result : EN_ATAPP_ERR_CONNECT_ATAPP_FAILED;
+#ifdef ATBUS_MACRO_AUDP_V1
+    // Let final ACKs leave under the same command deadline.
+    while (received && command_connection && command_connection->has_pending_audp_send() &&
+           !check_flag(flag_t::kTimeout)) {
+      flag_guard_t in_callback_guard(*this, flag_t::kInCallback);
+      uv_run(ev_loop_, UV_RUN_ONCE);
+    }
+#endif
   }
 
-  if (bus_node_) {
-    bus_node_->reset();
-    bus_node_.reset();
-  }
+  command_connection.reset();
   return ret;
 }
 LIBATAPP_MACRO_NAMESPACE_END

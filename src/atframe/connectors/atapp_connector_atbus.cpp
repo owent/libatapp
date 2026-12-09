@@ -91,6 +91,9 @@ LIBATAPP_MACRO_API atapp_connector_atbus::atapp_connector_atbus(app &owner)
   register_protocol("ipv4");
   register_protocol("ipv6");
   register_protocol("atcp");
+#ifdef ATBUS_MACRO_AUDP_V1
+  register_protocol("audp");
+#endif
   register_protocol("dns");
 
   atbus_topology_data_ = atfw::util::memory::make_strong_rc<atbus::topology_data>();
@@ -1510,7 +1513,18 @@ int32_t atapp_connector_atbus::on_start_connect_to_same_or_other_upstream_peer(
   if (!setup_reconnect_timer(handles_.find(connect_to_proxy_bus_id), std::chrono::system_clock::from_time_t(0))) {
     return EN_ATAPP_ERR_SUCCESS;
   }
-  int res = node->connect(proxy_addr.address);
+  int res;
+#ifdef ATBUS_MACRO_AUDP_V1
+  if (proxy_addr.scheme == "audp") {
+    atbus::channel::io_stream_udp_connect_options options;
+    options.expected_bus_id = connect_to_proxy_bus_id;
+    atbus::connection::ptr_t pending;
+    res = node->connect_audp(proxy_addr.address, options, pending);
+  } else
+#endif
+  {
+    res = node->connect(proxy_addr.address);
+  }
   if (res != EN_ATBUS_ERR_SUCCESS) {
     FWLOGERROR(
         "atbus node {:#x} connect to proxy bus id {:#x} at address {} failed with error code {}(origin bus id {:#x})",

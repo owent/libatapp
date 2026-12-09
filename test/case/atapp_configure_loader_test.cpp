@@ -1,7 +1,9 @@
 // Copyright 2026 atframework
 
+#include <atbus_node.h>
 #include <atframe/atapp.h>
 
+#include <algorithm/crypto_dh.h>
 #include <common/file_system.h>
 
 #include <cstdlib>
@@ -708,6 +710,125 @@ CASE_TEST(atapp_configure, expression_conf) {
   unsetenv("ATAPP_EXPR_TEST_NESTED_BETA");
   unsetenv("ATAPP_EXPR_TEST_LABEL_KEY");
   unsetenv("ATAPP_EXPR_TEST_LABEL_VALUE");
+}
+
+CASE_TEST(atapp_configure, ml_kem_key_exchange_parsing_and_atbus_mapping) {
+  struct key_exchange_parse_case {
+    const char *input;
+    atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_TYPE expected_atapp;
+    atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_TYPE expected_atbus;
+    const char *kem_name;
+  };
+  const key_exchange_parse_case cases[] = {
+      {"ml-kem-512", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512, "kem:ml-kem-512"},
+      {"MLKEM512", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512, "kem:ml-kem-512"},
+      {"ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512, "kem:ml-kem-512"},
+      {"11", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512, "kem:ml-kem-512"},
+      {"ml-kem-768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, "kem:ml-kem-768"},
+      {"ml_kem_768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, "kem:ml-kem-768"},
+      {"ml-kem-1024", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024, "kem:ml-kem-1024"},
+      {"MLKEM1024", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024, "kem:ml-kem-1024"},
+      {"X25519MLKEM768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768, "kem:x25519mlkem768"},
+      {"x25519-ml-kem-768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768, "kem:x25519mlkem768"},
+      {"SecP256r1MLKEM768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768, "kem:secp256r1mlkem768"},
+      {"p-256-ml-kem-768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768, "kem:secp256r1mlkem768"},
+      {"SecP384r1MLKEM1024", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024, "kem:secp384r1mlkem1024"},
+      {"p-384-ml-kem-1024", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024, "kem:secp384r1mlkem1024"},
+      {"23", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024, "kem:secp384r1mlkem1024"},
+  };
+
+  for (const auto &test_case : cases) {
+    setenv("ATAPP_BUS_CRYPTO_KEY_EXCHANGE_TYPE", test_case.input, 1);
+
+    atframework::atapp::app app;
+    const char *argv[] = {"unit-test", "--version"};
+    app.init(nullptr, 2, argv);
+    app.reload();
+
+    atapp::protocol::atapp_configure app_cfg;
+    app.parse_configures_into(app_cfg, "atapp", "ATAPP");
+    CASE_EXPECT_EQ(test_case.expected_atapp, app_cfg.bus().crypto().key_exchange_type());
+    CASE_EXPECT_EQ(test_case.expected_atapp, app.get_origin_configure().bus().crypto().key_exchange_type());
+
+    WLOG_GETCAT(0)->clear_sinks();
+  }
+  unsetenv("ATAPP_BUS_CRYPTO_KEY_EXCHANGE_TYPE");
+
+  // End-to-end check: verify app.init() + reload() maps ATAPP ML-KEM enum through convert_atbus_configure()
+  // into atbus::node::get_crypto_key_exchange_type() for every KEM supported by the active crypto backend.
+  std::string conf_path;
+  atfw::util::file_system::dirname(__FILE__, 0, conf_path);
+  conf_path += "/atapp_test_0.yaml";
+  if (!atfw::util::file_system::is_exist(conf_path.c_str())) {
+    return;
+  }
+
+#ifdef CRYPTO_DH_ENABLED
+  const auto &supported_kems = atfw::util::crypto::dh::get_all_curve_names();
+  std::unordered_set<std::string> supported_set(supported_kems.begin(), supported_kems.end());
+
+  const key_exchange_parse_case bus_cases[] = {
+      {"ml-kem-512", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_512,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_512, "kem:ml-kem-512"},
+      {"ml-kem-768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_768, "kem:ml-kem-768"},
+      {"ml-kem-1024", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_ML_KEM_1024,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_ML_KEM_1024, "kem:ml-kem-1024"},
+      {"x25519mlkem768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_X25519_ML_KEM_768, "kem:x25519mlkem768"},
+      {"secp256r1mlkem768", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP256R1_ML_KEM_768, "kem:secp256r1mlkem768"},
+      {"secp384r1mlkem1024", atapp::protocol::ATAPP_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024,
+       atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_SECP384R1_ML_KEM_1024, "kem:secp384r1mlkem1024"},
+  };
+
+  for (const auto &bus_case : bus_cases) {
+    setenv("ATAPP_BUS_CRYPTO_KEY_EXCHANGE_TYPE", bus_case.input, 1);
+
+    uv_loop_t ev_loop;
+    uv_loop_init(&ev_loop);
+    {
+      atframework::atapp::app app;
+      const char *argv[] = {"unit-test", "-c", conf_path.c_str(), "start"};
+      CASE_EXPECT_EQ(0, app.init(&ev_loop, 4, argv));
+      CASE_EXPECT_TRUE(!!app.get_bus_node());
+      if (app.get_bus_node()) {
+        if (supported_set.count(bus_case.kem_name) > 0) {
+          CASE_EXPECT_EQ(bus_case.expected_atbus, app.get_bus_node()->get_crypto_key_exchange_type());
+        } else {
+          CASE_EXPECT_EQ(atbus::protocol::ATBUS_CRYPTO_KEY_EXCHANGE_NONE,
+                         app.get_bus_node()->get_crypto_key_exchange_type());
+        }
+      }
+      app.stop();
+      while (!app.is_closed()) {
+        app.run_noblock();
+      }
+    }
+    int finish_event = 64;
+    while (0 != uv_loop_alive(&ev_loop) && finish_event-- > 0) {
+      uv_run(&ev_loop, UV_RUN_NOWAIT);
+    }
+    uv_loop_close(&ev_loop);
+    WLOG_GETCAT(0)->clear_sinks();
+  }
+  unsetenv("ATAPP_BUS_CRYPTO_KEY_EXCHANGE_TYPE");
+#endif
 }
 
 CASE_TEST_EVENT_ON_EXIT(unit_test_event_on_exit_shutdown_protobuf) {

@@ -15,6 +15,30 @@
 [codecov-link]: https://codecov.io/gh/owent/libatapp
 [license-badge]: https://img.shields.io/github/license/atframework/libatapp
 
+## AUDP 命令连接
+
+支持 AUDP v1 的 libatbus 可以通过 `audp://127.0.0.1:21437` 监听。命令客户端在只有 AUDP 可选时使用该地址，
+以临时节点 ID 0 发起可靠有序连接。服务端和命令客户端共用应用配置。以下例子使用服务端 ID 1，凭据取
+`atapp.bus.access_tokens` 中的第一项；部署时应填入至少 32 字节的随机凭据，并设置相应的 `access_token_max_number`。
+
+```yaml
+atapp:
+  id: 1
+  bus:
+    listen: ["audp://127.0.0.1:21437"]
+    access_token_max_number: 1
+    # access_tokens 由部署配置提供
+    audp:
+      permissions:
+        - { credential_index: 0, bus_id: 0, incoming: true, commands: true }
+        - { credential_index: 0, bus_id: 1, outgoing: true }
+```
+
+第一条规则允许持有该凭据的临时客户端执行命令，第二条允许客户端验证目标服务。普通节点按实际 bus ID 配置入站和出站权限。
+命令等待已验签并与本次请求匹配的响应，连接提前关闭或超时会返回错误。`audp.send_coalesce` 默认为 `true`，
+`audp.redundancy_ratio` 默认为 `0.125`，显式设为 0 可关闭主动冗余。`max_udp` 以 UDP 负载字节计，默认在 IPv4 使用 1472、IPv6 使用 1452。
+`supported_modes` 的第 N 位允许交付模式 N，默认允许全部四种模式。`combined_registration` 可显式开启合并注册应答。
+
 ## CI Job Matrix
 
 | Target System | Toolchain          | Note                  |
