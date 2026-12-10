@@ -838,10 +838,10 @@ CASE_TEST(atapp_configure, atbus_audp_configure_parsing) {
       "ATAPP_BUS_AUDP_PERMISSIONS_0_INCOMING",
       "ATAPP_BUS_AUDP_PERMISSIONS_0_OUTGOING",
       "ATAPP_BUS_AUDP_PERMISSIONS_0_COMMANDS",
-      "ATAPP_BUS_AUDP_SEND_COALESCE",
+      "ATAPP_BUS_AUDP_DISABLE_SEND_COALESCE",
       "ATAPP_BUS_AUDP_REDUNDANCY_RATIO",
       "ATAPP_BUS_AUDP_MAX_UDP",
-      "ATAPP_BUS_AUDP_SUPPORTED_MODES",
+      "ATAPP_BUS_AUDP_DISABLED_MODES",
       "ATAPP_BUS_AUDP_COMBINED_REGISTRATION",
   };
 
@@ -850,21 +850,18 @@ CASE_TEST(atapp_configure, atbus_audp_configure_parsing) {
   setenv("ATAPP_BUS_AUDP_PERMISSIONS_0_INCOMING", "true", 1);
   setenv("ATAPP_BUS_AUDP_PERMISSIONS_0_OUTGOING", "false", 1);
   setenv("ATAPP_BUS_AUDP_PERMISSIONS_0_COMMANDS", "true", 1);
-  setenv("ATAPP_BUS_AUDP_SEND_COALESCE", "false", 1);
+  setenv("ATAPP_BUS_AUDP_DISABLE_SEND_COALESCE", "true", 1);
   setenv("ATAPP_BUS_AUDP_REDUNDANCY_RATIO", "1.25", 1);
   setenv("ATAPP_BUS_AUDP_MAX_UDP", "1200", 1);
-  setenv("ATAPP_BUS_AUDP_SUPPORTED_MODES", "3", 1);
+  setenv("ATAPP_BUS_AUDP_DISABLED_MODES", "3", 1);
   setenv("ATAPP_BUS_AUDP_COMBINED_REGISTRATION", "true", 1);
 
   atframework::atapp::app app;
   const char *argv[] = {"unit-test", "--version"};
   app.init(nullptr, 2, argv);
-  app.reload();
+  CASE_EXPECT_EQ(0, app.reload());
 
-  atapp::protocol::atapp_configure app_cfg;
-  app.parse_configures_into(app_cfg, "atapp", "ATAPP");
-
-  const auto &audp = app_cfg.bus().audp();
+  const auto &audp = app.get_origin_configure().bus().audp();
   CASE_EXPECT_EQ(1, audp.permissions_size());
   if (1 == audp.permissions_size()) {
     const auto &perm = audp.permissions(0);
@@ -874,15 +871,29 @@ CASE_TEST(atapp_configure, atbus_audp_configure_parsing) {
     CASE_EXPECT_FALSE(perm.outgoing());
     CASE_EXPECT_TRUE(perm.commands());
   }
-  CASE_EXPECT_TRUE(audp.has_send_coalesce());
-  CASE_EXPECT_FALSE(audp.send_coalesce());
-  CASE_EXPECT_TRUE(audp.has_redundancy_ratio());
+  CASE_EXPECT_TRUE(audp.disable_send_coalesce());
   CASE_EXPECT_GT(audp.redundancy_ratio(), 1.24);
   CASE_EXPECT_LT(audp.redundancy_ratio(), 1.26);
   CASE_EXPECT_EQ(static_cast<uint32_t>(1200), audp.max_udp());
-  CASE_EXPECT_TRUE(audp.has_supported_modes());
-  CASE_EXPECT_EQ(static_cast<uint32_t>(3), audp.supported_modes());
+  CASE_EXPECT_EQ(3u, audp.disabled_modes());
   CASE_EXPECT_TRUE(audp.combined_registration());
+
+  unsetenv("ATAPP_BUS_AUDP_DISABLE_SEND_COALESCE");
+  unsetenv("ATAPP_BUS_AUDP_REDUNDANCY_RATIO");
+  unsetenv("ATAPP_BUS_AUDP_DISABLED_MODES");
+  CASE_EXPECT_EQ(0, app.reload());
+
+  const auto &defaults = app.get_origin_configure().bus().audp();
+  CASE_EXPECT_FALSE(defaults.disable_send_coalesce());
+  CASE_EXPECT_EQ(0.0, defaults.redundancy_ratio());
+  CASE_EXPECT_EQ(0u, defaults.disabled_modes());
+  const std::string default_settings = defaults.SerializeAsString();
+
+  setenv("ATAPP_BUS_AUDP_DISABLE_SEND_COALESCE", "false", 1);
+  setenv("ATAPP_BUS_AUDP_REDUNDANCY_RATIO", "0", 1);
+  setenv("ATAPP_BUS_AUDP_DISABLED_MODES", "0", 1);
+  CASE_EXPECT_EQ(0, app.reload());
+  CASE_EXPECT_EQ(default_settings, app.get_origin_configure().bus().audp().SerializeAsString());
 
   WLOG_GETCAT(0)->clear_sinks();
   for (const char *key : env_keys) {

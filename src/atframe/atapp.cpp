@@ -315,6 +315,7 @@ static void apply_atbus_configure(atbus::node::conf_t &to, const protocol::atbus
   }
   to.overwrite_listen_path = from.overwrite_listen_path();
 #ifdef ATBUS_MACRO_AUDP_V1
+  constexpr uint32_t kAudpAllModes = 0b1111;
   const auto &audp = from.audp();
   for (const auto &permission : audp.permissions()) {
     if (permission.credential_index() < to.access_tokens.size()) {
@@ -324,15 +325,9 @@ static void apply_atbus_configure(atbus::node::conf_t &to, const protocol::atbus
   }
   to.audp_max_udp = audp.max_udp();
   to.audp_combined_registration = audp.combined_registration();
-  if (audp.has_supported_modes()) {
-    to.audp_supported_modes = audp.supported_modes();
-  }
-  if (audp.has_send_coalesce()) {
-    to.audp_send_coalesce = audp.send_coalesce();
-  }
-  if (audp.has_redundancy_ratio()) {
-    to.audp_redundancy_ratio = audp.redundancy_ratio();
-  }
+  to.audp_supported_modes = kAudpAllModes & ~audp.disabled_modes();
+  to.audp_send_coalesce = !audp.disable_send_coalesce();
+  to.audp_redundancy_ratio = audp.redundancy_ratio();
 #endif
 
   protobuf_to_chrono_set_duration(to.first_idle_timeout, from.first_idle_timeout());

@@ -438,7 +438,7 @@ static inline void dump_pick_field_min(ATBUS_MACRO_PROTOBUF_NAMESPACE_ID::Timest
 
 template <class Ty>
 static inline void dump_pick_field_min(Ty &out) {
-  out = std::numeric_limits<Ty>::min();
+  out = std::numeric_limits<Ty>::lowest();
 }
 
 static inline void dump_pick_field_max(bool &out) { out = true; }

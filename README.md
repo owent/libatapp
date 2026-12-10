@@ -35,9 +35,10 @@ atapp:
 ```
 
 第一条规则允许持有该凭据的临时客户端执行命令，第二条允许客户端验证目标服务。普通节点按实际 bus ID 配置入站和出站权限。
-命令等待已验签并与本次请求匹配的响应，连接提前关闭或超时会返回错误。`audp.send_coalesce` 默认为 `true`，
-`audp.redundancy_ratio` 默认为 `0.125`，显式设为 0 可关闭主动冗余。`max_udp` 以 UDP 负载字节计，默认在 IPv4 使用 1472、IPv6 使用 1452。
-`supported_modes` 的第 N 位允许交付模式 N，默认允许全部四种模式。`combined_registration` 可显式开启合并注册应答。
+命令等待已验签并与本次请求匹配的响应，连接提前关闭或超时会返回错误。小包默认合并，将
+`audp.disable_send_coalesce` 设为 `true` 可关闭合并。`audp.redundancy_ratio` 默认为 `0`，发送端不发送主动副本和 XOR 修复包。
+`max_udp` 以 UDP 负载字节计，默认在 IPv4 使用 1472、IPv6 使用 1452。`disabled_modes` 的第 N 位禁止交付模式 N，
+默认为 `0`，允许全部四种模式。拨号端默认请求可靠、有序模式。`combined_registration` 可显式开启合并注册应答。
 
 ## CI Job Matrix
 
