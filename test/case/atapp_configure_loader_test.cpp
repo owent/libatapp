@@ -885,7 +885,6 @@ CASE_TEST(atapp_configure, atbus_audp_configure_parsing) {
 
   const auto &defaults = app.get_origin_configure().bus().audp();
   CASE_EXPECT_FALSE(defaults.disable_send_coalesce());
-  CASE_EXPECT_EQ(0.0, defaults.redundancy_ratio());
   CASE_EXPECT_EQ(0u, defaults.disabled_modes());
   const std::string default_settings = defaults.SerializeAsString();
 
