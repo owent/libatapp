@@ -6,7 +6,6 @@
 
 #include <algorithm/base64.h>
 
-#include <algorithm/murmur_hash.h>
 #include <common/string_oprs.h>
 #include <log/log_wrapper.h>
 #include <random/random_generator.h>
@@ -98,12 +97,9 @@ void etcd_watcher::process() {
             (atfw::util::time::time_utility::get_sys_now() * 1000000) + atfw::util::time::time_utility::get_now_usec();
         memcpy(&buffer[sizeof(pid)], &now_usec, sizeof(now_usec));
 
-        uint32_t seed = atfw::util::hash::murmur_hash3_x86_32(buffer, sizeof(buffer), LIBATAPP_MACRO_HASH_MAGIC_NUMBER);
-        atfw::util::random::xoshiro256_starstar random_generator{
-            static_cast<atfw::util::random::xoshiro256_starstar::result_type>(seed)};
         int64_t offset = (rpc_.startup_random_delay_max - rpc_.startup_random_delay_min).count();
         std::chrono::system_clock::duration select_offset =
-            std::chrono::system_clock::duration(random_generator.random_between<int64_t>(0, offset));
+            std::chrono::system_clock::duration(owner_->random_between<int64_t>(0, offset));
         rpc_.watcher_next_request_time = app::get_sys_now() + select_offset;
       } else {
         rpc_.watcher_next_request_time = app::get_sys_now() + rpc_.startup_random_delay_min;

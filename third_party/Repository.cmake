@@ -1,6 +1,7 @@
 # Copyright 2026 atframework
 project_third_party_include_port("compression/import.cmake")
 project_third_party_include_port("algorithm/tbb.cmake")
+project_third_party_include_port("algorithm/xxhash.cmake")
 project_third_party_include_port("libuv/libuv.cmake")
 project_third_party_include_port("fmtlib/fmtlib.cmake")
 project_third_party_include_port("yaml-cpp/yaml-cpp.cmake")

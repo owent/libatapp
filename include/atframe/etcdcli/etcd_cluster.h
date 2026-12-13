@@ -429,6 +429,21 @@ class etcd_cluster {
   LIBATAPP_MACRO_API void remove_on_event_down(on_event_up_down_handle_t &handle);
   LIBATAPP_MACRO_API void reset_on_event_down_handle(on_event_up_down_handle_t &handle);
 
+  // LIBATAPP_MACRO_API ran
+
+  LIBATAPP_MACRO_API atfw::util::random::mt19937::result_type random();
+
+  template <typename ResultType>
+  ATFW_UTIL_FORCEINLINE ResultType random_between(ResultType lowest, ResultType highest) noexcept {
+    if (highest <= lowest) {
+      return lowest;
+    }
+    atfw::util::random::mt19937::result_type res = random_generator_();
+    return static_cast<ResultType>(
+        static_cast<ResultType>(res % static_cast<atfw::util::random::mt19937::result_type>(highest - lowest)) +
+        lowest);
+  }
+
  private:
   void remove_keepalive_path(etcd_keepalive_deletor *keepalive_deletor, bool delay_delete);
   bool has_local_transport() const noexcept;

@@ -6,7 +6,7 @@
 #include <gsl/select-gsl.h>
 #include <time/time_utility.h>
 
-#include <algorithm/murmur_hash.h>
+#include <xxhash.h>
 
 #include <atframe/etcdcli/etcd_discovery.h>
 
@@ -78,10 +78,10 @@ static_assert(0 != (static_cast<uint8_t>(search_mode_internal_flag::kUnique) &
 
 static std::pair<uint64_t, uint64_t> consistent_hash_calc(gsl::span<const unsigned char> buf, uint32_t seed) {
   std::pair<uint64_t, uint64_t> ret;
-  uint64_t out[2] = {0};
-  ::atfw::util::hash::murmur_hash3_x64_128(buf.data(), static_cast<int>(buf.size()), seed, out);
-  ret.first = out[0];
-  ret.second = out[1];
+  XXH128_hash_t out =
+      XXH3_128bits_withSeed(reinterpret_cast<const void *>(buf.data()), buf.size(), static_cast<XXH64_hash_t>(seed));
+  ret.first = out.high64;
+  ret.second = out.low64;
 
   return ret;
 }

@@ -8,9 +8,9 @@
 #include <libatbus_protocol.h>
 
 #include <algorithm/crypto_cipher.h>
-#include <algorithm/murmur_hash.h>
 #include <gsl/select-gsl.h>
 #include <std/explicit_declare.h>
+#include <xxhash.h>
 
 #if defined(ATFRAMEWORK_UTILS_CRYPTO_USE_OPENSSL) || defined(ATFRAMEWORK_UTILS_CRYPTO_USE_LIBRESSL) || \
     defined(ATFRAMEWORK_UTILS_CRYPTO_USE_BORINGSSL)
@@ -284,12 +284,10 @@ static atbus::protocol::ATBUS_COMPRESSION_LEVEL convert_atbus_configure(protocol
 static uint64_t hash_inherited_labels(const ::google::protobuf::RepeatedPtrField<std::string> &labels) noexcept {
   uint64_t ret = 0;
   for (const auto &label : labels) {
-    uint64_t label_hash[2];
-    ::atfw::util::hash::murmur_hash3_x64_128(reinterpret_cast<const void *>(label.data()),
-                                             static_cast<int>(label.size()), LIBATAPP_MACRO_HASH_MAGIC_NUMBER,
-                                             label_hash);
+    XXH64_hash_t label_hash = XXH3_64bits_withSeed(reinterpret_cast<const void *>(label.data()), label.size(),
+                                                   static_cast<XXH64_hash_t>(LIBATAPP_MACRO_HASH_MAGIC_NUMBER));
     // boost::hash_combine 合并每个标签的散列, 使指纹覆盖标签边界
-    ret ^= (label_hash[0] ^ label_hash[1]) + 0x9e3779b97f4a7c15ULL + (ret << 6) + (ret >> 2);
+    ret ^= label_hash + 0x9e3779b97f4a7c15ULL + (ret << 6) + (ret >> 2);
   }
   return ret;
 }
@@ -2990,10 +2988,10 @@ int app::apply_configure() {
   }
 
   {
-    uint64_t hash_out[2];
-    ::atfw::util::hash::murmur_hash3_x64_128(conf_.origin.name().data(), static_cast<int>(conf_.origin.name().size()),
-                                             LIBATAPP_MACRO_HASH_MAGIC_NUMBER, hash_out);
-    conf_.hash_code = LOG_WRAPPER_FWAPI_FORMAT("{:016X}{:016X}", hash_out[0], hash_out[1]);
+    XXH128_hash_t hash_out =
+        XXH3_128bits_withSeed(reinterpret_cast<const void *>(conf_.origin.name().data()), conf_.origin.name().size(),
+                              static_cast<XXH64_hash_t>(LIBATAPP_MACRO_HASH_MAGIC_NUMBER));
+    conf_.hash_code = LOG_WRAPPER_FWAPI_FORMAT("{:016X}{:016X}", hash_out.high64, hash_out.low64);
   }
 
   // Changing hostname is not allowed
