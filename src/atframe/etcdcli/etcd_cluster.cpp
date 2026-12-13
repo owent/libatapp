@@ -1920,7 +1920,7 @@ LIBATAPP_MACRO_API void etcd_cluster::reset_on_event_down_handle(on_event_up_dow
   handle = event_on_down_callbacks_.end();
 }
 
-LIBATAPP_MACRO_API atfw::util::random::mt19937::result_type etcd_cluster::random() { return random_generator_(); }
+LIBATAPP_MACRO_API etcd_cluster::random_result_type etcd_cluster::random() { return random_generator_(); }
 
 void etcd_cluster::add_stats_error_request() {
   ++stats_.sum_error_requests;

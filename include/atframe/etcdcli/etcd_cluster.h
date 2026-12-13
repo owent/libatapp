@@ -140,6 +140,8 @@ class etcd_cluster {
   using on_event_up_down_handle_set_t = std::list<on_event_up_down_fn_t>;
   using on_event_up_down_handle_t = on_event_up_down_handle_set_t::iterator;
 
+  using random_result_type = atfw::util::random::mt19937_64::result_type;
+
  public:
   LIBATAPP_MACRO_API etcd_cluster();
   LIBATAPP_MACRO_API ~etcd_cluster();
@@ -431,17 +433,16 @@ class etcd_cluster {
 
   // LIBATAPP_MACRO_API ran
 
-  LIBATAPP_MACRO_API atfw::util::random::mt19937::result_type random();
+  LIBATAPP_MACRO_API random_result_type random();
 
   template <typename ResultType>
   ATFW_UTIL_FORCEINLINE ResultType random_between(ResultType lowest, ResultType highest) noexcept {
     if (highest <= lowest) {
       return lowest;
     }
-    atfw::util::random::mt19937::result_type res = random_generator_();
-    return static_cast<ResultType>(
-        static_cast<ResultType>(res % static_cast<atfw::util::random::mt19937::result_type>(highest - lowest)) +
-        lowest);
+    random_result_type res = random_generator_();
+    return static_cast<ResultType>(static_cast<ResultType>(res % static_cast<random_result_type>(highest - lowest)) +
+                                   lowest);
   }
 
  private:
@@ -497,7 +498,7 @@ class etcd_cluster {
 
   int32_t owner_pid_;
   uint32_t flags_;
-  atfw::util::random::mt19937 random_generator_;
+  atfw::util::random::mt19937_64 random_generator_;
   conf_t conf_;
   stats_t stats_;
   atfw::util::log::log_wrapper::ptr_t logger_;
