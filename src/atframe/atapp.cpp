@@ -1579,7 +1579,17 @@ LIBATAPP_MACRO_API atfw::util::network::http_request::curl_m_bind_ptr_t app::get
   return curl_multi_;
 }
 
-LIBATAPP_MACRO_API void app::set_app_version(const std::string &ver) { conf_.app_version = ver; }
+LIBATAPP_MACRO_API void app::set_app_version(const std::string &ver) {
+  if (ver == conf_.app_version) {
+    return;
+  }
+
+  if (internal_module_service_discovery_) {
+    internal_module_service_discovery_->set_maybe_update_keepalive_topology_value();
+    internal_module_service_discovery_->set_maybe_update_keepalive_discovery_value();
+  }
+  conf_.app_version = ver;
+}
 
 LIBATAPP_MACRO_API const std::string &app::get_app_version() const noexcept { return conf_.app_version; }
 
