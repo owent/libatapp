@@ -134,9 +134,6 @@ static bool round_robin_compare_index(const etcd_discovery_node::ptr_t &l, const
 
   const auto &ldi = l->get_discovery_info();
   const auto &rdi = r->get_discovery_info();
-  if (ldi.runtime().stateful_pod_index() != rdi.runtime().stateful_pod_index()) {
-    return ldi.runtime().stateful_pod_index() < rdi.runtime().stateful_pod_index();
-  }
 
   if (ldi.id() != rdi.id()) {
     return ldi.id() < rdi.id();
