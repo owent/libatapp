@@ -120,19 +120,18 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   bool setup_reconnect_timer(const handle_map_t::iterator &iter,
                              std::chrono::system_clock::time_point previous_timeout);
 
-  int32_t try_direct_reconnect(const atbus_connection_handle_ptr_t &handle);
+  int32_t try_direct_reconnect(const atbus_connection_handle_ptr_t &handle, bool scheduled = false);
 
   int32_t try_connect_to(const etcd_discovery_node &discovery, const atapp_connection_handle::ptr_t &handle,
-                         bool allow_proxy);
+                         bool allow_proxy, const atbus_connection_handle_data *scheduled_handle = nullptr);
 
   int32_t on_start_connect_to_connected_endpoint(const etcd_discovery_node &discovery,
                                                  const atapp_connection_handle::ptr_t &handle);
 
-  int32_t on_start_connect_to_same_or_other_upstream_peer(const etcd_discovery_node &discovery,
-                                                          atbus::topology_relation_type relation,
-                                                          const atapp_connection_handle::ptr_t &handle,
-                                                          const atbus::topology_registry::ptr_t &topology_registry,
-                                                          bool allow_proxy);
+  int32_t on_start_connect_to_same_or_other_upstream_peer(
+      const etcd_discovery_node &discovery, atbus::topology_relation_type relation,
+      const atapp_connection_handle::ptr_t &handle, const atbus::topology_registry::ptr_t &topology_registry,
+      bool allow_proxy, const atbus_connection_handle_data *scheduled_handle = nullptr);
 
   int32_t on_start_connect_to_upstream_peer(const etcd_discovery_node &discovery,
                                             const atapp_connection_handle::ptr_t &handle,

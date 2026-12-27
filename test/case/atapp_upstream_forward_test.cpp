@@ -257,6 +257,104 @@ struct three_node_apps {
   }
 };
 
+static void check_proxy_becomes_active(bool already_ready) {
+  using app_type = atframework::atapp::app;
+  int upstream_received = 0;
+  int target_received = 0;
+  three_node_apps apps;
+  const bool initialized = apps.init_all();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+
+  const auto upstream_id = apps.upstream.get_app_id();
+  const auto target_id = apps.node3.get_app_id();
+  auto connected = [&]() {
+    auto bus1 = apps.node1.get_bus_node();
+    auto bus3 = apps.node3.get_bus_node();
+    return bus1 && bus3 && bus1->is_endpoint_available(upstream_id) && bus3->is_endpoint_available(upstream_id);
+  };
+  apps.pump_until(connected);
+  CASE_EXPECT_TRUE(connected());
+  if (!connected()) return;
+  apps.inject_all_discovery();
+  apps.setup_topology();
+
+  // Create the upstream's proxy record before it has an application endpoint of its own.
+  auto target = apps.node1.mutable_endpoint(apps.node3_discovery);
+  CASE_EXPECT_TRUE(target != nullptr);
+  if (!target) return;
+  CASE_EXPECT_TRUE(apps.node1.get_endpoint(upstream_id) == nullptr);
+#if !defined(NDEBUG)
+  constexpr uint32_t kAtbusHandleFlagActiveConnection = 0x01;  // atbus_connection_handle_flags_t::kActiveConnection
+  auto connector = apps.node1.get_atbus_connector();
+  CASE_EXPECT_TRUE(connector != nullptr);
+  if (!connector) return;
+  CASE_EXPECT_EQ(upstream_id, connector->get_connection_handle_proxy_bus_id(target_id));
+  auto before = connector->get_connection_handle_debug_info(upstream_id);
+  CASE_EXPECT_EQ(1u, before.proxy_for_count);
+  CASE_EXPECT_EQ(0u, before.flags & kAtbusHandleFlagActiveConnection);
+  if (already_ready) {
+    // Simulate the transport reporting readiness before the application binds its handle.
+    connector->set_handle_ready_by_bus_id(upstream_id);
+  }
+  CASE_EXPECT_EQ(already_ready, connector->is_connection_handle_ready(upstream_id));
+#else
+  (void)already_ready;
+#endif
+
+  auto upstream = apps.node1.mutable_endpoint(apps.upstream_discovery);
+  CASE_EXPECT_TRUE(upstream != nullptr);
+  if (!upstream) return;
+  auto *handle = upstream->get_ready_connection_handle();
+  CASE_EXPECT_TRUE(handle != nullptr);
+  if (handle != nullptr) {
+    CASE_EXPECT_EQ(upstream_id, handle->get_private_data_u64());
+  }
+#if !defined(NDEBUG)
+  auto after = connector->get_connection_handle_debug_info(upstream_id);
+  CASE_EXPECT_NE(0u, after.flags & kAtbusHandleFlagActiveConnection);
+  CASE_EXPECT_EQ(1u, after.proxy_for_count);
+#endif
+
+  auto receive = [&, upstream_id](app_type &receiver, const app_type::message_sender_t &sender,
+                                  const app_type::message_t &msg) {
+    std::string payload{reinterpret_cast<const char *>(msg.data.data()), msg.data.size()};
+    if (&receiver == &apps.upstream) {
+      ++upstream_received;
+      CASE_EXPECT_EQ(apps.node1.get_app_id(), sender.direct_source_id);
+      CASE_EXPECT_EQ("to-upstream", payload);
+    } else {
+      ++target_received;
+      CASE_EXPECT_EQ(upstream_id, sender.direct_source_id);
+      CASE_EXPECT_EQ("to-target", payload);
+    }
+    return 0;
+  };
+  apps.upstream.set_evt_on_forward_request(receive);
+  apps.node3.set_evt_on_forward_request(receive);
+  auto send = [&apps](uint64_t id, const char *payload) {
+    return apps.node1.send_message(
+        id, 100, gsl::span<const unsigned char>{reinterpret_cast<const unsigned char *>(payload), strlen(payload)});
+  };
+  CASE_EXPECT_EQ(0, send(upstream_id, "to-upstream"));
+  CASE_EXPECT_EQ(0, send(target_id, "to-target"));
+  apps.pump_until([&]() { return upstream_received > 0 && target_received > 0; });
+  CASE_EXPECT_EQ(1, upstream_received);
+  CASE_EXPECT_EQ(1, target_received);
+
+  apps.node1.remove_endpoint(target_id);
+  CASE_EXPECT_TRUE(upstream->get_ready_connection_handle() != nullptr);
+#if !defined(NDEBUG)
+  CASE_EXPECT_FALSE(connector->has_connection_handle(target_id));
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_debug_info(upstream_id).proxy_for_count);
+#endif
+  apps.node1.remove_endpoint(upstream_id);
+  CASE_EXPECT_FALSE(upstream->has_connection_handle());
+#if !defined(NDEBUG)
+  CASE_EXPECT_FALSE(connector->has_connection_handle(upstream_id));
+#endif
+}
+
 }  // namespace
 
 // ============================================================
@@ -470,6 +568,12 @@ CASE_TEST(atapp_upstream_forward, upstream_connected_forward_success) {
 
   CASE_EXPECT_EQ(1, node1_received);
 }
+
+CASE_TEST(atapp_upstream_forward, proxy_becomes_active) { check_proxy_becomes_active(false); }
+
+#if !defined(NDEBUG)
+CASE_TEST(atapp_upstream_forward, ready_proxy_becomes_active) { check_proxy_becomes_active(true); }
+#endif
 
 // ============================================================
 // A.3: upstream_connected_target_unreachable
