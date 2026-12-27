@@ -197,9 +197,251 @@ static void create_3node_endpoints(atframework::atapp::app &node1, atframework::
   CASE_EXPECT_TRUE(target.mutable_endpoint(upstream_disc));
 }
 
+static atapp::etcd_discovery_node::ptr_t make_downstream_discovery(atapp::app_id_t id) {
+  atapp::protocol::atapp_discovery info;
+  info.set_id(id);
+  info.set_name("downstream-" + std::to_string(id));
+  info.add_listen("ipv4://127.0.0.1:2191" + std::to_string(id));
+  auto discovery = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  discovery->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
+  return discovery;
+}
+
+static void put_topology_peer(atapp::app &root, atapp::app_id_t id, atapp::app_id_t parent) {
+  auto peer = atfw::util::memory::make_strong_rc<atapp::protocol::atapp_topology_info>();
+  peer->set_id(id);
+  peer->set_upstream_id(parent);
+  root.trigger_event_on_topology_event(atapp::etcd_watch_event::kPut, peer, atapp::etcd_data_version{});
+}
+
+// Start only the root. Reparenting 2 after creating 4 makes the connector retain both hops (4 -> 2 -> 3).
+static bool setup_passive_proxy_chain(atapp::app &root) {
+  const auto conf = get_topo_test_conf_path("atapp_test_topo_2.yaml");
+  const char *args[] = {"root", "-c", conf.c_str(), "start"};
+  if (root.init(nullptr, 4, args, nullptr) != 0) return false;
+  auto bus = root.get_bus_node();
+  auto connector = root.get_atbus_connector();
+  if (bus == nullptr || connector == nullptr) return false;
+  put_topology_peer(root, 2, root.get_app_id());
+  put_topology_peer(root, 3, root.get_app_id());
+  put_topology_peer(root, 4, 2);
+  root.get_service_discovery_module()->get_global_discovery().add_node(make_downstream_discovery(2));
+  if (root.mutable_endpoint(make_downstream_discovery(4)) == nullptr ||
+      connector->get_connection_handle_proxy_bus_id(4) != 2) {
+    return false;
+  }
+
+  put_topology_peer(root, 2, 3);
+  return connector->get_connection_handle_proxy_bus_id(4) == 2 &&
+         connector->get_connection_handle_proxy_bus_id(2) == 3 &&
+         connector->get_connection_handle_debug_info(3).proxy_for_count == 1 && root.get_endpoint(2) == nullptr &&
+         root.get_endpoint(3) == nullptr && bus->get_endpoint(2) == nullptr && bus->get_endpoint(3) == nullptr;
+}
+
 #endif
 
 }  // namespace
+
+#if !defined(NDEBUG)
+CASE_TEST(atapp_topology_change, release_idle_proxy_chain) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  auto connector = root.get_atbus_connector();
+  root.remove_endpoint(4);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(4));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+}
+
+CASE_TEST(atapp_topology_change, release_until_shared_proxy) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  auto connector = root.get_atbus_connector();
+  put_topology_peer(root, 5, 3);
+  auto sibling = root.mutable_endpoint(make_downstream_discovery(5));
+  CASE_EXPECT_TRUE(sibling != nullptr);
+  if (sibling == nullptr) return;
+  CASE_EXPECT_EQ(2u, connector->get_connection_handle_debug_info(3).proxy_for_count);
+
+  root.remove_endpoint(4);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_debug_info(3).proxy_for_count);
+  CASE_EXPECT_EQ(3u, connector->get_connection_handle_proxy_bus_id(5));
+  CASE_EXPECT_TRUE(sibling->has_connection_handle());
+
+  root.remove_endpoint(5);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+}
+
+CASE_TEST(atapp_topology_change, proxy_backoff_without_pending_messages) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  auto connector = root.get_atbus_connector();
+  auto restore_time = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  root.tick();
+  connector->set_handle_unready_by_bus_id(2);
+  for (uint32_t i = 1; i <= 2; ++i) {
+    auto state = connector->get_connection_handle_debug_info(2);
+    CASE_EXPECT_EQ(i, state.reconnect_retry_times);
+    atapp::app::set_sys_now(state.reconnect_next_timepoint);
+    root.tick();
+  }
+
+  auto waiting = connector->get_connection_handle_debug_info(2);
+  CASE_EXPECT_EQ(1u, waiting.proxy_for_count);
+  CASE_EXPECT_EQ(2u, waiting.reconnect_retry_times);
+  CASE_EXPECT_TRUE(waiting.pending_timer_timeout == waiting.reconnect_next_timepoint + std::chrono::seconds(8));
+  CASE_EXPECT_EQ(2u, connector->get_connection_handle_proxy_bus_id(4));
+
+  // A downstream without an independent timer must not keep the failed route alive forever.
+  if (!waiting.exists) return;
+  atapp::app::set_sys_now(waiting.pending_timer_timeout);
+  root.tick();
+  CASE_EXPECT_FALSE(connector->has_connection_handle(4));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+}
+
+CASE_TEST(atapp_topology_change, release_until_active_proxy) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  auto connector = root.get_atbus_connector();
+  auto active = root.mutable_endpoint(make_downstream_discovery(3));
+  CASE_EXPECT_TRUE(active != nullptr);
+  if (active == nullptr) return;
+  root.remove_endpoint(4);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_TRUE(connector->has_connection_handle(3));
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_debug_info(3).proxy_for_count);
+  CASE_EXPECT_EQ(0u, active->get_pending_message_count());
+  CASE_EXPECT_TRUE(active->has_connection_handle());
+  root.remove_endpoint(3);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+}
+
+CASE_TEST(atapp_topology_change, rebind_to_existing_ancestor) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  // Only the caller has a snapshot of 4. Losing 3 while detaching 2 would leave 4 waiting for discovery.
+  auto connector = root.get_atbus_connector();
+  CASE_EXPECT_TRUE(root.get_discovery_node_by_id(4) == nullptr);
+  put_topology_peer(root, 4, 3);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_EQ(3u, connector->get_connection_handle_proxy_bus_id(4));
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_debug_info(3).proxy_for_count);
+  root.remove_endpoint(4);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+}
+
+CASE_TEST(atapp_topology_change, out_of_order_proxy_reparent) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  auto connector = root.get_atbus_connector();
+  root.get_service_discovery_module()->get_global_discovery().add_node(make_downstream_discovery(4));
+  auto active = root.mutable_endpoint(make_downstream_discovery(3));
+  CASE_EXPECT_TRUE(active != nullptr && active->has_connection_handle());
+  if (active == nullptr || !active->has_connection_handle()) return;
+
+  // The event for 3 arrives first. Linking it to 4 now would close a cycle through 2.
+  put_topology_peer(root, 3, 4);
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_proxy_bus_id(3));
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_debug_info(4).proxy_for_count);
+
+  // After 4 moves, the very same update is valid and must not be treated as already applied.
+  put_topology_peer(root, 4, root.get_app_id());
+  put_topology_peer(root, 3, 4);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_proxy_bus_id(4));
+  CASE_EXPECT_EQ(4u, connector->get_connection_handle_proxy_bus_id(3));
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_debug_info(4).proxy_for_count);
+  root.remove_endpoint(3);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+  CASE_EXPECT_TRUE(connector->has_connection_handle(4));
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_debug_info(4).proxy_for_count);
+  root.remove_endpoint(4);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(4));
+}
+
+CASE_TEST(atapp_topology_change, keep_previous_route_when_rebind_would_cycle) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  // The registry forgets 4 immediately, but the connector retains 4 -> 2 until its topology timeout.
+  auto connector = root.get_atbus_connector();
+  auto lost = atfw::util::memory::make_strong_rc<atapp::protocol::atapp_topology_info>();
+  lost->set_id(4);
+  root.trigger_event_on_topology_event(atapp::etcd_watch_event::kDelete, lost, atapp::etcd_data_version{});
+  CASE_EXPECT_TRUE(connector->has_lost_topology_flag(4));
+  put_topology_peer(root, 2, 4);
+  CASE_EXPECT_EQ(2u, connector->get_connection_handle_proxy_bus_id(4));
+  CASE_EXPECT_EQ(3u, connector->get_connection_handle_proxy_bus_id(2));
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_debug_info(4).proxy_for_count);
+  put_topology_peer(root, 2, 3);
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_debug_info(3).proxy_for_count);
+  root.remove_endpoint(4);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+}
+
+CASE_TEST(atapp_topology_change, remove_proxy_with_descendants) {
+  atapp::app root;
+  const bool ready = setup_passive_proxy_chain(root);
+  CASE_EXPECT_TRUE(ready);
+  if (!ready) return;
+
+  auto connector = root.get_atbus_connector();
+  auto active = root.mutable_endpoint(make_downstream_discovery(3));
+  auto *leaf = root.get_endpoint(4);
+  CASE_EXPECT_TRUE(active != nullptr && leaf != nullptr);
+  if (active == nullptr || leaf == nullptr) return;
+  CASE_EXPECT_TRUE(active->has_connection_handle() && leaf->has_connection_handle());
+  const unsigned char payload[] = "retry";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, root.send_message(4, 99, data));
+  CASE_EXPECT_EQ(1u, leaf->get_pending_message_count());
+  root.remove_endpoint(3);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(3));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(2));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(4));
+  CASE_EXPECT_FALSE(active->has_connection_handle());
+  CASE_EXPECT_TRUE(root.get_endpoint(4) == leaf);
+  if (root.get_endpoint(4) != leaf) return;
+  CASE_EXPECT_FALSE(leaf->has_connection_handle());
+  CASE_EXPECT_EQ(1u, leaf->get_pending_message_count());
+
+  // Only the cached endpoint knows the target's discovery. The next send must rebuild the route.
+  CASE_EXPECT_EQ(0, root.send_message(leaf->get_name(), 100, data));
+  CASE_EXPECT_TRUE(leaf->has_connection_handle());
+  CASE_EXPECT_TRUE(connector->has_connection_handle(4));
+  CASE_EXPECT_EQ(3u, connector->get_connection_handle_proxy_bus_id(4));
+  CASE_EXPECT_EQ(2u, leaf->get_pending_message_count());
+
+  // While the replacement is connecting, keep using its handle and queue.
+  CASE_EXPECT_EQ(0, root.send_message(leaf->get_discovery(), 101, data));
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_debug_info(3).proxy_for_count);
+  CASE_EXPECT_EQ(3u, leaf->get_pending_message_count());
+}
+#endif
 
 // ============================================================
 // D.1: topology_change_new_upstream_not_connected

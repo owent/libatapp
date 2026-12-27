@@ -146,9 +146,10 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
   void remove_connection_handle(const handle_map_t::iterator &iter);
 
-  void bind_connection_handle_proxy(atbus_connection_handle_data &target, atbus_connection_handle_data &proxy);
+  bool bind_connection_handle_proxy(atbus_connection_handle_data &target, atbus_connection_handle_data &proxy);
 
-  void unbind_connection_handle_proxy(atbus_connection_handle_data &target, atbus_connection_handle_data &proxy);
+  atbus_connection_handle_ptr_t unbind_connection_handle_proxy(atbus_connection_handle_data &target);
+  void release_idle_proxy(const atbus_connection_handle_ptr_t &proxy);
 
  private:
   handle_map_t handles_;

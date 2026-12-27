@@ -57,6 +57,7 @@ class atapp_endpoint {
    private:
     friend class app;
     static void close(atapp_endpoint &endpoint);
+    static bool &connecting(atapp_endpoint &endpoint) { return endpoint.connecting_; }
   };
 
   UTIL_DESIGN_PATTERN_NOCOPYABLE(atapp_endpoint)
@@ -109,6 +110,7 @@ class atapp_endpoint {
 
  private:
   bool closing_;
+  bool connecting_ = false;
   app *owner_;
   atfw::util::time::time_utility::raw_time_t nearest_waker_;
   atfw::util::time::time_utility::raw_time_t gc_timepoint_;

@@ -2183,6 +2183,11 @@ LIBATAPP_MACRO_API int32_t app::send_message(uint64_t target_node_id, int32_t ty
       break;
     }
 
+    if (!cache->has_connection_handle() && cache->get_discovery()) {
+      auto discovery = cache->get_discovery();
+      return send_message(discovery, type, data, msg_sequence, metadata);
+    }
+
     int32_t ret = 0;
     if (nullptr != msg_sequence) {
       ret = cache->push_forward_message(type, *msg_sequence, data, metadata);
@@ -2243,6 +2248,11 @@ LIBATAPP_MACRO_API int32_t app::send_message(const std::string &target_node_name
 
     if (nullptr == cache) {
       break;
+    }
+
+    if (!cache->has_connection_handle() && cache->get_discovery()) {
+      auto discovery = cache->get_discovery();
+      return send_message(discovery, type, data, msg_sequence, metadata);
     }
 
     int32_t ret = 0;
@@ -2617,7 +2627,6 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
   uint64_t id = discovery->get_discovery_info().id();
   const std::string &name = discovery->get_discovery_info().name();
   atapp_endpoint::ptr_t ret;
-  bool is_created = false;
   bool need_update_id_index = false;
   bool need_update_name_index = false;
   do {
@@ -2656,7 +2665,6 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
 
   if (!ret) {
     ret = atapp_endpoint::create(*this);
-    is_created = !!ret;
   }
   if (ret) {
     if (need_update_id_index) {
@@ -2668,8 +2676,14 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
     ret->update_discovery(discovery);
   }
 
-  // Wake and maybe it's should be cleanup if it's a new endpoint
-  if (is_created && ret) {
+  // A cached endpoint can outlive its last handle. on_start_connect may send again before bind.
+  if (ret && !ret->has_connection_handle()) {
+    auto &connecting = atapp_endpoint::internal_accessor::connecting(*ret);
+    if (connecting) {
+      return ret;
+    }
+    connecting = true;
+    auto guard = gsl::finally([&connecting]() { connecting = false; });
     ret->add_waker(get_next_tick_time());
     atapp_connection_handle::ptr_t handle = std::make_shared<atapp_connection_handle>();
 

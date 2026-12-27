@@ -181,6 +181,63 @@ static void setup_discovery_test_env(atframework::atapp::app &node1, atframework
 
 }  // namespace
 
+#if !defined(NDEBUG)
+CASE_TEST(atapp_discovery_reconnect, remove_idle_proxy_waiting_for_discovery) {
+  atapp::app local;
+  const auto conf = get_disc_test_conf_path("atapp_test_discovery_3.yaml");
+  const char *args[] = {"local", "-c", conf.c_str(), "start"};
+  const int init_result = local.init(nullptr, 4, args, nullptr);
+  CASE_EXPECT_EQ(0, init_result);
+  if (init_result != 0) return;
+
+  auto bus = local.get_bus_node();
+  auto connector = local.get_atbus_connector();
+  CASE_EXPECT_TRUE(bus != nullptr && connector != nullptr && bus->get_topology_registry() != nullptr);
+  if (!bus || !connector || !bus->get_topology_registry()) return;
+
+  // A simplex address cannot open the control channel. The next hop has no discovery entry yet.
+  constexpr uint64_t proxy_id = 0x504;
+  constexpr uint64_t target_id = 0x505;
+  bus->get_topology_registry()->update_peer(proxy_id, 0, nullptr);
+  bus->get_topology_registry()->update_peer(target_id, proxy_id, nullptr);
+  auto &discovery = local.get_service_discovery_module()->get_global_discovery();
+  auto target = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  atapp::protocol::atapp_discovery info;
+  info.set_id(target_id);
+  info.set_name("discovery-target");
+  info.add_listen("shm://0x505");
+  target->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
+  discovery.add_node(target);
+  CASE_EXPECT_TRUE(local.mutable_endpoint(target) != nullptr);
+  CASE_EXPECT_EQ(proxy_id, connector->get_connection_handle_proxy_bus_id(target_id));
+  auto waiting = connector->get_connection_handle_debug_info(proxy_id);
+  CASE_EXPECT_EQ(1u, waiting.proxy_for_count);
+  CASE_EXPECT_NE(0u, waiting.flags & kAtbusHandleFlagWaitForDiscoveryToConnect);
+  CASE_EXPECT_FALSE(waiting.timer_handle_expired);
+  CASE_EXPECT_EQ(1u, waiting.reconnect_retry_times);
+  CASE_EXPECT_TRUE(bus->get_endpoint(proxy_id) == nullptr);
+  if (!waiting.exists || waiting.timer_handle_expired) return;
+
+  local.remove_endpoint(target_id);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(target_id));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(proxy_id));
+
+  // Neither late discovery nor the original deadline may revive an unused route.
+  auto proxy = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  info.set_id(proxy_id);
+  info.set_name("discovery-proxy");
+  info.set_listen(0, "ipv4://127.0.0.1:22004");
+  proxy->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
+  discovery.add_node(proxy);
+  connector->on_discovery_event(atapp::etcd_discovery_action_t::kPut, proxy);
+  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::app::set_sys_now(waiting.reconnect_next_timepoint);
+  local.tick();
+  CASE_EXPECT_FALSE(connector->has_connection_handle(proxy_id));
+  CASE_EXPECT_EQ(0u, bus->get_connection_timer_size());
+}
+#endif
+
 // ============================================================
 // E.1: discovery_delete_then_put_reconnect
 // on_discovery_event(kDelete) → kWaitForDiscoveryToConnect set →
