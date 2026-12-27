@@ -308,6 +308,38 @@ static bool prepare_one_way_peers(direct_three_node_apps &apps) {
          bus1->get_topology_relation(id, nullptr) == atbus::topology_relation_type::kSameUpstreamPeer;
 }
 
+// Route node1 -> node2 (same-upstream peer dialed by node1) -> synthetic target 0x204.
+// Because 0x204 exposes only a simplex address, node1 opens a passive direct peer connection to node2.
+static atapp::atapp_endpoint::ptr_t prepare_peer_proxy_target(direct_three_node_apps &apps) {
+  if (!prepare_one_way_peers(apps)) return nullptr;
+  auto bus1 = apps.node1.get_bus_node();
+  auto connector = apps.node1.get_atbus_connector();
+  const auto proxy_id = apps.node2.get_app_id();
+  if (bus1 == nullptr || connector == nullptr || bus1->get_topology_registry() == nullptr) return nullptr;
+
+  atapp::protocol::atapp_discovery info;
+  info.set_id(0x204);
+  info.set_name("direct-test-peer-proxy-target");
+  info.add_listen("shm://0x204");
+  auto discovery = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  discovery->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
+  apps.node1.get_service_discovery_module()->get_global_discovery().add_node(discovery);
+  bus1->get_topology_registry()->update_peer(info.id(), proxy_id, nullptr);
+  connector->update_topology_peer(info.id(), proxy_id, nullptr);
+
+  auto target = apps.node1.mutable_endpoint(discovery);
+  apps.pump_until([&]() {
+    return bus1->is_endpoint_available(proxy_id) && target != nullptr &&
+           target->get_ready_connection_handle() != nullptr;
+  });
+  CASE_EXPECT_TRUE(apps.node1.get_endpoint(proxy_id) == nullptr);
+  CASE_EXPECT_EQ(proxy_id, connector->get_connection_handle_proxy_bus_id(info.id()));
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_debug_info(proxy_id).proxy_for_count);
+  CASE_EXPECT_TRUE(bus1->is_endpoint_available(proxy_id));
+  CASE_EXPECT_TRUE(target != nullptr && target->get_ready_connection_handle() != nullptr);
+  return target;
+}
+
 // Only the far end is synthetic. The next hop is either node2 (a physical child of upstream)
 // or upstream (the actual parent of node1), and has no application handle of its own.
 static atapp::atapp_endpoint::ptr_t prepare_transitive_target(direct_three_node_apps &apps, bool via_upstream) {
@@ -784,17 +816,17 @@ CASE_TEST(atapp_direct_connect, direct_reconnect_success_after_failure) {
 #if !defined(NDEBUG)
 CASE_TEST(atapp_direct_connect, idle_proxy_disconnect_preserves_reentrant_replacement) {
   direct_three_node_apps apps;
-  auto target = prepare_transitive_target(apps, /*via_upstream=*/false);
+  auto target = prepare_peer_proxy_target(apps);
   CASE_EXPECT_TRUE(target != nullptr);
   if (target == nullptr) return;
 
-  auto bus = apps.upstream.get_bus_node();
-  auto connector = apps.upstream.get_atbus_connector();
+  auto bus = apps.node1.get_bus_node();
+  auto connector = apps.node1.get_atbus_connector();
   const auto proxy_id = apps.node2.get_app_id();
   int disconnected = 0;
   atapp::atapp_endpoint::ptr_t replacement;
-  auto restore = gsl::finally([&]() { apps.upstream.set_evt_on_app_disconnected(nullptr); });
-  apps.upstream.set_evt_on_app_disconnected([&](atapp::app &source, atbus::endpoint &peer, int result) {
+  auto restore = gsl::finally([&]() { apps.node1.set_evt_on_app_disconnected(nullptr); });
+  apps.node1.set_evt_on_app_disconnected([&](atapp::app &source, atbus::endpoint &peer, int result) {
     if (peer.get_id() != proxy_id) return 0;
     ++disconnected;
     CASE_EXPECT_EQ(0, result);
@@ -806,53 +838,53 @@ CASE_TEST(atapp_direct_connect, idle_proxy_disconnect_preserves_reentrant_replac
     return 0;
   });
 
-  apps.upstream.remove_endpoint(target->get_id());
+  apps.node1.remove_endpoint(target->get_id());
   CASE_EXPECT_EQ(1, disconnected);
   CASE_EXPECT_FALSE(target->has_connection_handle());
   CASE_EXPECT_TRUE(bus->get_endpoint(proxy_id) == nullptr);
   CASE_EXPECT_TRUE(replacement != nullptr && replacement->has_connection_handle());
   CASE_EXPECT_TRUE(connector->has_connection_handle(proxy_id));
   CASE_EXPECT_EQ(0u, connector->get_connection_handle_debug_info(proxy_id).proxy_for_count);
-  apps.upstream.remove_endpoint(proxy_id);
+  apps.node1.remove_endpoint(proxy_id);
   CASE_EXPECT_FALSE(connector->has_connection_handle(proxy_id));
   CASE_EXPECT_EQ(1, disconnected);
 }
 
 CASE_TEST(atapp_direct_connect, promoted_proxy_stays_connected_after_last_target) {
   direct_three_node_apps apps;
-  auto target = prepare_transitive_target(apps, /*via_upstream=*/false);
+  auto target = prepare_peer_proxy_target(apps);
   CASE_EXPECT_TRUE(target != nullptr);
   if (target == nullptr) return;
 
-  auto proxy = apps.upstream.mutable_endpoint(apps.node2_discovery);
+  auto proxy = apps.node1.mutable_endpoint(apps.node2_discovery);
   CASE_EXPECT_TRUE(proxy != nullptr);
   if (proxy == nullptr) return;
   const auto proxy_id = apps.node2.get_app_id();
-  auto connector = apps.upstream.get_atbus_connector();
+  auto connector = apps.node1.get_atbus_connector();
   CASE_EXPECT_TRUE(proxy->get_ready_connection_handle() != nullptr);
   CASE_EXPECT_EQ(0u, proxy->get_pending_message_count());
-  apps.upstream.remove_endpoint(target->get_id());
+  apps.node1.remove_endpoint(target->get_id());
   CASE_EXPECT_FALSE(connector->has_connection_handle(target->get_id()));
   CASE_EXPECT_EQ(0u, connector->get_connection_handle_debug_info(proxy_id).proxy_for_count);
   CASE_EXPECT_TRUE(connector->is_connection_handle_ready(proxy_id));
   CASE_EXPECT_TRUE(proxy->get_ready_connection_handle() != nullptr);
-  CASE_EXPECT_TRUE(apps.upstream.get_bus_node()->is_endpoint_available(proxy_id));
+  CASE_EXPECT_TRUE(apps.node1.get_bus_node()->is_endpoint_available(proxy_id));
 }
 
 CASE_TEST(atapp_direct_connect, expired_proxy_disconnects_and_closes_descendants) {
   direct_three_node_apps apps;
-  auto target = prepare_transitive_target(apps, /*via_upstream=*/false);
+  auto target = prepare_peer_proxy_target(apps);
   CASE_EXPECT_TRUE(target != nullptr);
   if (target == nullptr) return;
 
   const auto proxy_id = apps.node2.get_app_id();
-  auto connector = apps.upstream.get_atbus_connector();
+  auto connector = apps.node1.get_atbus_connector();
   int disconnected = 0;
   auto restore = gsl::finally([&]() {
-    apps.upstream.set_evt_on_app_disconnected(nullptr);
+    apps.node1.set_evt_on_app_disconnected(nullptr);
     atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
   });
-  apps.upstream.set_evt_on_app_disconnected([&](atapp::app &, atbus::endpoint &peer, int) {
+  apps.node1.set_evt_on_app_disconnected([&](atapp::app &, atbus::endpoint &peer, int) {
     if (peer.get_id() == proxy_id) ++disconnected;
     return 0;
   });
@@ -861,12 +893,99 @@ CASE_TEST(atapp_direct_connect, expired_proxy_disconnects_and_closes_descendants
   CASE_EXPECT_TRUE(lost.lost_topology_timeout > atapp::app::get_sys_now());
   if (lost.lost_topology_timeout <= atapp::app::get_sys_now()) return;
   atapp::app::set_sys_now(lost.lost_topology_timeout);
-  apps.upstream.tick();
+  apps.node1.tick();
   CASE_EXPECT_FALSE(connector->has_connection_handle(proxy_id));
   CASE_EXPECT_FALSE(connector->has_connection_handle(target->get_id()));
   CASE_EXPECT_FALSE(target->has_connection_handle());
-  CASE_EXPECT_TRUE(apps.upstream.get_bus_node()->get_endpoint(proxy_id) == nullptr);
+  CASE_EXPECT_TRUE(apps.node1.get_bus_node()->get_endpoint(proxy_id) == nullptr);
   CASE_EXPECT_EQ(1, disconnected);
+}
+
+CASE_TEST(atapp_direct_connect, expired_target_closes_handle_before_idle_proxy_disconnect_callback) {
+  direct_three_node_apps apps;
+  auto target = prepare_peer_proxy_target(apps);
+  CASE_EXPECT_TRUE(target != nullptr);
+  if (target == nullptr) return;
+
+  const auto proxy_id = apps.node2.get_app_id();
+  const auto target_id = target->get_id();
+  auto connector = apps.node1.get_atbus_connector();
+  int disconnected = 0;
+  auto restore = gsl::finally([&]() {
+    apps.node1.set_evt_on_app_disconnected(nullptr);
+    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  });
+  apps.node1.set_evt_on_app_disconnected([&](atapp::app &source, atbus::endpoint &peer, int) {
+    if (peer.get_id() != proxy_id) return 0;
+    ++disconnected;
+    // Target's old app_handle must already be closed and unbound before disconnect callbacks run.
+    CASE_EXPECT_FALSE(target->has_connection_handle());
+    CASE_EXPECT_TRUE(target->get_ready_connection_handle() == nullptr);
+    auto rebuilt = source.mutable_endpoint(target->get_discovery());
+    CASE_EXPECT_EQ(target.get(), rebuilt.get());
+    CASE_EXPECT_TRUE(target->has_connection_handle());
+    return 0;
+  });
+
+  apps.node1.tick();
+  connector->remove_topology_peer(target_id);
+  const auto lost = connector->get_connection_handle_debug_info(target_id);
+  CASE_EXPECT_TRUE(lost.lost_topology_timeout > atapp::app::get_sys_now());
+  if (lost.lost_topology_timeout <= atapp::app::get_sys_now()) return;
+  atapp::app::set_sys_now(lost.lost_topology_timeout);
+  apps.node1.tick();
+  CASE_EXPECT_EQ(1, disconnected);
+  CASE_EXPECT_TRUE(target->has_connection_handle());
+  CASE_EXPECT_TRUE(connector->has_connection_handle(target_id));
+}
+
+CASE_TEST(atapp_direct_connect, direct_downstream_proxy_stays_connected_after_last_target) {
+  direct_three_node_apps apps;
+  auto target = prepare_transitive_target(apps, /*via_upstream=*/false);
+  CASE_EXPECT_TRUE(target != nullptr);
+  if (target == nullptr) return;
+
+  auto bus = apps.upstream.get_bus_node();
+  auto connector = apps.upstream.get_atbus_connector();
+  const auto child_id = apps.node2.get_app_id();
+  const auto target_id = target->get_id();
+  auto target_discovery = target->get_discovery();
+  int disconnected = 0;
+  auto restore = gsl::finally([&]() {
+    apps.upstream.set_evt_on_app_disconnected(nullptr);
+    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  });
+  apps.upstream.set_evt_on_app_disconnected([&](atapp::app &, atbus::endpoint &peer, int) {
+    if (peer.get_id() == child_id) ++disconnected;
+    return 0;
+  });
+
+  // Removing the last target releases the idle connector record without disconnecting the physical child.
+  apps.upstream.remove_endpoint(target_id);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(target_id));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(child_id));
+  CASE_EXPECT_EQ(0, disconnected);
+  CASE_EXPECT_TRUE(bus->is_endpoint_available(child_id));
+
+  // Even when the child's topology is deleted and expires, the physical child link must remain connected.
+  target = apps.upstream.mutable_endpoint(target_discovery);
+  CASE_EXPECT_TRUE(target != nullptr && target->get_ready_connection_handle() != nullptr);
+  if (!target) return;
+  apps.upstream.tick();
+  auto lost_peer = atfw::util::memory::make_strong_rc<atapp::protocol::atapp_topology_info>();
+  lost_peer->set_id(child_id);
+  apps.upstream.trigger_event_on_topology_event(atapp::etcd_watch_event::kDelete, lost_peer,
+                                                atapp::etcd_data_version{});
+  const auto lost = connector->get_connection_handle_debug_info(child_id);
+  CASE_EXPECT_TRUE(lost.lost_topology_timeout > atapp::app::get_sys_now());
+  if (lost.lost_topology_timeout <= atapp::app::get_sys_now()) return;
+  atapp::app::set_sys_now(lost.lost_topology_timeout);
+  apps.upstream.tick();
+  CASE_EXPECT_FALSE(connector->has_connection_handle(child_id));
+  CASE_EXPECT_FALSE(connector->has_connection_handle(target_id));
+  CASE_EXPECT_FALSE(target->has_connection_handle());
+  CASE_EXPECT_EQ(0, disconnected);
+  CASE_EXPECT_TRUE(bus->is_endpoint_available(child_id));
 }
 
 CASE_TEST(atapp_direct_connect, direct_upstream_stays_connected_after_last_target) {
@@ -880,9 +999,7 @@ CASE_TEST(atapp_direct_connect, direct_upstream_stays_connected_after_last_targe
   const auto upstream_id = apps.upstream.get_app_id();
   apps.node1.remove_endpoint(target->get_id());
   CASE_EXPECT_FALSE(connector->has_connection_handle(target->get_id()));
-  auto retained = connector->get_connection_handle_debug_info(upstream_id);
-  CASE_EXPECT_TRUE(retained.exists);
-  CASE_EXPECT_EQ(0u, retained.proxy_for_count);
+  CASE_EXPECT_FALSE(connector->has_connection_handle(upstream_id));
   CASE_EXPECT_TRUE(bus->get_upstream_endpoint() != nullptr && bus->get_upstream_endpoint()->get_id() == upstream_id);
   CASE_EXPECT_TRUE(bus->is_endpoint_available(upstream_id));
 }
@@ -966,7 +1083,7 @@ CASE_TEST(atapp_direct_connect, reconnect_after_direct_endpoint_removal) {
   expect_pending_delivery_after_retry(apps, *endpoint, /*wait_for_timer=*/false);
 }
 
-CASE_TEST(atapp_direct_connect, reconnect_handshake_failure_consumes_one_attempt_per_dial) {
+static void check_failed_handshake_retries(bool queue_before_exhaustion) {
   direct_three_node_apps apps;
   const bool ready = prepare_one_way_peers(apps);
   CASE_EXPECT_TRUE(ready);
@@ -980,6 +1097,7 @@ CASE_TEST(atapp_direct_connect, reconnect_handshake_failure_consumes_one_attempt
   auto original = bus2->get_on_new_connection_handle();
   auto restore = gsl::finally([&]() {
     bus2->set_on_new_connection_handle(original);
+    apps.node2.set_evt_on_forward_request(nullptr);
     atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
   });
   // Count real TCP accepts and close each stream before registration can create an endpoint.
@@ -997,6 +1115,8 @@ CASE_TEST(atapp_direct_connect, reconnect_handshake_failure_consumes_one_attempt
 
   const auto max_attempts = apps.node1.get_origin_configure().bus().reconnect_max_try_times();
   CASE_EXPECT_EQ(3u, max_attempts);
+  const unsigned char payload[] = "retry";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
   auto endpoint = apps.node1.mutable_endpoint(apps.node2_discovery);
   CASE_EXPECT_TRUE(endpoint != nullptr);
   if (!endpoint) return;
@@ -1018,12 +1138,58 @@ CASE_TEST(atapp_direct_connect, reconnect_handshake_failure_consumes_one_attempt
     CASE_EXPECT_EQ(0u, bus1->get_connection_timer_size());
     CASE_EXPECT_EQ(attempt, connector->get_connection_handle_reconnect_retry_times(id));
 
+    // Enqueue late enough that the original message survives the last backoff interval.
+    if (queue_before_exhaustion && attempt == max_attempts) {
+      CASE_EXPECT_EQ(0, apps.node1.send_message(id, 101, data));
+      CASE_EXPECT_EQ(1u, endpoint->get_pending_message_count());
+    }
     atapp::app::set_sys_now(info.reconnect_next_timepoint);
     apps.node1.tick();
   }
-  CASE_EXPECT_FALSE(connector->has_connection_handle(id));
   CASE_EXPECT_EQ(0u, bus1->get_connection_timer_size());
   CASE_EXPECT_EQ(max_attempts, accepted);
+  if (!queue_before_exhaustion) {
+    CASE_EXPECT_FALSE(connector->has_connection_handle(id));
+    return;
+  }
+
+  const auto stopped = connector->get_connection_handle_debug_info(id);
+  CASE_EXPECT_TRUE(stopped.exists && stopped.timer_handle_expired);
+  CASE_EXPECT_EQ(max_attempts, stopped.reconnect_retry_times);
+  CASE_EXPECT_TRUE(endpoint->has_connection_handle());
+  connector->update_topology_peer(id, apps.upstream.get_app_id(), nullptr);
+  atapp::app::set_sys_now(atapp::app::get_sys_now() + std::chrono::seconds(1));
+  apps.node1.tick();
+  CASE_EXPECT_EQ(0u, bus1->get_connection_timer_size());
+  CASE_EXPECT_EQ(1u, endpoint->get_pending_message_count());
+
+  bus2->set_on_new_connection_handle(original);
+  std::vector<int32_t> received;
+  apps.node2.set_evt_on_forward_request(
+      [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &msg) {
+        CASE_EXPECT_EQ(apps.node1.get_app_id(), sender.direct_source_id);
+        received.push_back(msg.type);
+        return 0;
+      });
+  CASE_EXPECT_EQ(0, apps.node1.send_message(endpoint->get_name(), 102, data));
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_reconnect_retry_times(id));
+  CASE_EXPECT_EQ(1u, bus1->get_connection_timer_size());
+  CASE_EXPECT_EQ(0, apps.node1.send_message(apps.node2_discovery, 103, data));
+  CASE_EXPECT_EQ(1u, connector->get_connection_handle_reconnect_retry_times(id));
+  CASE_EXPECT_EQ(1u, bus1->get_connection_timer_size());
+  apps.pump_until([&]() { return received.size() >= 3; });
+  CASE_EXPECT_TRUE(received == std::vector<int32_t>({101, 102, 103}));
+  CASE_EXPECT_EQ(0u, endpoint->get_pending_message_count());
+  CASE_EXPECT_TRUE(bus1->is_endpoint_available(id));
+  CASE_EXPECT_EQ(0u, connector->get_connection_handle_reconnect_retry_times(id));
+}
+
+CASE_TEST(atapp_direct_connect, reconnect_handshake_failure_consumes_one_attempt_per_dial) {
+  check_failed_handshake_retries(false);
+}
+
+CASE_TEST(atapp_direct_connect, new_message_restarts_exhausted_direct_connection) {
+  check_failed_handshake_retries(true);
 }
 #endif
 

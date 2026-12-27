@@ -2615,75 +2615,88 @@ LIBATAPP_MACRO_API void app::remove_endpoint(const atapp_endpoint::ptr_t &enpoin
   }
 }
 
-LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discovery_node::ptr_t &discovery) {
-  if (is_closing()) {
-    return nullptr;
-  }
-
-  if (!discovery) {
-    return nullptr;
-  }
-
-  uint64_t id = discovery->get_discovery_info().id();
-  const std::string &name = discovery->get_discovery_info().name();
+atapp_endpoint::ptr_t app::index_endpoint(const atapp::protocol::atapp_discovery &info, bool create) {
+  const auto id = info.id();
+  const auto &name = info.name();
+  auto by_id = 0 == id ? endpoint_index_by_id_.end() : endpoint_index_by_id_.find(id);
+  auto by_name = name.empty() ? endpoint_index_by_name_.end() : endpoint_index_by_name_.find(name);
   atapp_endpoint::ptr_t ret;
-  bool need_update_id_index = false;
-  bool need_update_name_index = false;
-  do {
-    if (0 == id) {
-      break;
+  if (by_id != endpoint_index_by_id_.end()) {
+    ret = by_id->second;
+    if (by_name != endpoint_index_by_name_.end() && by_name->second == ret) {
+      return ret;
     }
-
-    endpoint_index_by_id_t::const_iterator iter_id = endpoint_index_by_id_.find(id);
-    if (iter_id != endpoint_index_by_id_.end()) {
-      ret = iter_id->second;
-    }
-
-    need_update_id_index = !ret;
-  } while (false);
-
-  do {
-    if (name.empty()) {
-      break;
-    }
-
-    endpoint_index_by_name_t::const_iterator iter_name = endpoint_index_by_name_.find(name);
-    if (iter_name != endpoint_index_by_name_.end()) {
-      if (ret && iter_name->second == ret) {
-        break;
+    // 更新 discovery 前移除旧名称，不能误删已被其他 ID 接管的索引。
+    if (!ret->get_name().empty() && ret->get_name() != name) {
+      auto old = endpoint_index_by_name_.find(ret->get_name());
+      if (old != endpoint_index_by_name_.end() && old->second == ret) {
+        endpoint_index_by_name_.erase(old);
       }
-      if (ret) {
-        remove_endpoint(id);
-        need_update_id_index = true;
-      }
-      ret = iter_name->second;
-      need_update_name_index = !ret;
-    } else {
-      need_update_name_index = true;
     }
-  } while (false);
-
-  if (!ret) {
+  } else if (by_name != endpoint_index_by_name_.end() && 0 == by_name->second->get_id()) {
+    ret = by_name->second;
+  } else if (create) {
     ret = atapp_endpoint::create(*this);
   }
-  if (ret) {
-    if (need_update_id_index) {
-      endpoint_index_by_id_[id] = ret;
+  // 同名换 ID 只转移名称。旧端点和待发队列仍按原 ID 处理，PUT 不主动建连。
+  if (ret != nullptr && 0 != id && by_id == endpoint_index_by_id_.end()) {
+    endpoint_index_by_id_.emplace(id, ret);
+  }
+  // 旧端点回收后，调用方仍可能持有旧 discovery。重建时只按旧 ID 缓存，名称归当前注册的实例。
+  if (create && id != 0 && !name.empty()) {
+    auto current = get_discovery_node_by_name(name);
+    if (current && current->get_discovery_info().id() != 0 && current->get_discovery_info().id() != id) {
+      return ret;
     }
-    if (need_update_name_index) {
-      endpoint_index_by_name_[name] = ret;
+  }
+  if (by_name != endpoint_index_by_name_.end()) {
+    if (ret != nullptr) {
+      by_name->second = ret;
+    } else {
+      endpoint_index_by_name_.erase(by_name);
     }
-    ret->update_discovery(discovery);
+  } else if (ret != nullptr && !name.empty()) {
+    endpoint_index_by_name_.emplace(name, ret);
+  }
+  return ret;
+}
+
+LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discovery_node::ptr_t &discovery) {
+  if (is_closing() || !discovery) {
+    return nullptr;
+  }
+
+  const auto id = discovery->get_discovery_info().id();
+  const auto &name = discovery->get_discovery_info().name();
+  atapp_endpoint::ptr_t ret;
+  if (id != 0) {
+    auto by_id = endpoint_index_by_id_.find(id);
+    if (by_id != endpoint_index_by_id_.end() && by_id->second->get_name() == name) {
+      // 旧 ID 重连不能覆盖同名新实例的索引。
+      ret = by_id->second;
+    } else {
+      // 只有首次创建或名称冲突才查服务发现。旧快照不能撤销同一 ID 的更名。
+      auto current = get_discovery_node_by_id(id);
+      if (current && current->get_discovery_info().name() != name) {
+        return mutable_endpoint(current);
+      }
+    }
+  }
+  if (!ret) {
+    ret = index_endpoint(discovery->get_discovery_info(), true);
+  }
+  if (ret != nullptr) {
+    atapp_endpoint::internal_accessor::refresh_discovery(*ret, discovery);
   }
 
   // A cached endpoint can outlive its last handle. on_start_connect may send again before bind.
   if (ret && !ret->has_connection_handle()) {
-    auto &connecting = atapp_endpoint::internal_accessor::connecting(*ret);
-    if (connecting) {
+    const auto now = check_flag(flag_t::kInTick) ? tick_timer_.last_tick_timepoint : get_sys_now();
+    if (!atapp_endpoint::internal_accessor::begin_connect(*ret, now)) {
       return ret;
     }
-    connecting = true;
-    auto guard = gsl::finally([&connecting]() { connecting = false; });
+    auto guard =
+        gsl::finally([&]() { atapp_endpoint::internal_accessor::end_connect(*ret, now + conf_.timer_tick_interval); });
     ret->add_waker(get_next_tick_time());
     atapp_connection_handle::ptr_t handle = std::make_shared<atapp_connection_handle>();
 
@@ -2743,6 +2756,14 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
         }
 
         int res = connector_protocol->on_start_connect(*discovery, *ret, addr, handle);
+        if (atapp_endpoint::internal_accessor::is_closing(*ret)) {
+          // 回调已移除端点。让连接器按正常关闭流程释放已接管的句柄，不再尝试其他地址。
+          if (handle.use_count() > 1) {
+            atapp_connector_bind_helper::bind(*handle, *connector_protocol);
+            atapp_connector_bind_helper::unbind(*handle, *connector_protocol);
+          }
+          break;
+        }
         if (0 == res && handle.use_count() > 1) {
           atapp_connector_bind_helper::bind(*handle, *connector_protocol);
           atapp_endpoint_bind_helper::bind(*handle, *ret);
@@ -3376,7 +3397,7 @@ int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_t
         }
 
         // Delay recycle
-        if (!ep->has_connection_handle()) {
+        if (!ep->has_connection_handle() && 0 == ep->get_pending_message_count()) {
           if (tick_timer_.last_tick_timepoint >= ep->get_gc_timepoint()) {
             remove_endpoint(ep);
           } else {
@@ -3393,8 +3414,9 @@ int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_t
     if (round_res > 0) {
       ret += round_res;
     } else {
-      // No more event, exit directly
-      more_messages = false;
+      // 已释放的端点或仅更新 GC 时间的唤醒不产生消息，仍要处理其他到期队列。
+      more_messages =
+          !endpoint_waker_.empty() && endpoint_waker_.begin()->first.first <= tick_timer_.last_tick_timepoint;
     }
   }
 
@@ -3887,16 +3909,9 @@ LIBATAPP_MACRO_API void app::trigger_event_on_discovery_event(etcd_discovery_act
       FWLOGINFO("app {}({}, type={}:{}) got a PUT discovery event({}({}, type={}:{}))", get_app_name(), get_app_id(),
                 get_type_id(), get_type_name(), discovery_info.name(), discovery_info.id(), discovery_info.type_id(),
                 discovery_info.type_name());
-      if (0 != discovery_info.id()) {
-        auto *ep = get_endpoint(discovery_info.id());
-        if (ep != nullptr) {
-          ep->update_discovery(node);
-        }
-      } else {
-        auto *ep = get_endpoint(discovery_info.name());
-        if (ep != nullptr) {
-          ep->update_discovery(node);
-        }
+      auto ep = index_endpoint(discovery_info, false);
+      if (ep != nullptr) {
+        ep->update_discovery(node);
       }
     } else {
       FWLOGINFO("app {}({}, type={}:{}) got a DELETE discovery event({}({}, type={}:{})", get_app_name(), get_app_id(),

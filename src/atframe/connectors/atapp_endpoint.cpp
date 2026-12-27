@@ -21,9 +21,31 @@ LIBATAPP_MACRO_NAMESPACE_BEGIN
 
 void atapp_endpoint::internal_accessor::close(atapp_endpoint &endpoint) { endpoint.reset(); }
 
+bool atapp_endpoint::internal_accessor::begin_connect(atapp_endpoint &endpoint,
+                                                      atfw::util::time::time_utility::raw_time_t now) {
+  if ((endpoint.flags_ & (kConnecting | kClosing)) != 0 || now < endpoint.next_connect_timepoint_) {
+    return false;
+  }
+  endpoint.flags_ = (endpoint.flags_ & kRetrying) | kConnecting;
+  return true;
+}
+
+void atapp_endpoint::internal_accessor::end_connect(atapp_endpoint &endpoint,
+                                                    atfw::util::time::time_utility::raw_time_t retry_at) {
+  if (is_closing(endpoint)) {
+    return;
+  }
+  const bool bound = endpoint.has_connection_handle();
+  if (bound) {
+    endpoint.flags_ &= ~kConnecting;
+  } else {
+    endpoint.flags_ &= kRetrying;
+  }
+  endpoint.next_connect_timepoint_ = bound ? decltype(retry_at){} : retry_at;
+}
+
 LIBATAPP_MACRO_API atapp_endpoint::atapp_endpoint(app &owner, construct_helper_t &)
-    : closing_(false),
-      owner_(&owner),
+    : owner_(&owner),
       discovery_applied_inherited_labels_hash_(0),
       pending_message_size_(0)
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
@@ -62,10 +84,11 @@ LIBATAPP_MACRO_API atapp_endpoint::~atapp_endpoint() {
 }
 
 void atapp_endpoint::reset() {
-  if (closing_) {
+  if ((flags_ & kClosing) != 0) {
     return;
   }
-  closing_ = true;
+  // 移除后仍可能有发送回调持有端点，保持关闭状态，不能再次入队。
+  flags_ = kClosing;
 
   cancel_pending_messages();
 
@@ -77,12 +100,10 @@ void atapp_endpoint::reset() {
       atapp_endpoint_bind_helper::unbind(**iter, *this);
     }
   }
-
-  closing_ = false;
 }
 
 LIBATAPP_MACRO_API void atapp_endpoint::add_connection_handle(atapp_connection_handle &handle) {
-  if (closing_) {
+  if ((flags_ & kClosing) != 0) {
     return;
   }
 
@@ -90,7 +111,7 @@ LIBATAPP_MACRO_API void atapp_endpoint::add_connection_handle(atapp_connection_h
 }
 
 LIBATAPP_MACRO_API void atapp_endpoint::remove_connection_handle(atapp_connection_handle &handle) {
-  if (closing_) {
+  if ((flags_ & kClosing) != 0) {
     return;
   }
 
@@ -128,6 +149,11 @@ LIBATAPP_MACRO_API const etcd_discovery_node::ptr_t &atapp_endpoint::get_discove
 }
 
 LIBATAPP_MACRO_API void atapp_endpoint::update_discovery(const etcd_discovery_node::ptr_t &discovery) noexcept {
+  apply_discovery(discovery, true);
+}
+
+void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery, bool notified) noexcept {
+  const bool discovery_changed = (discovery != discovery_);
   discovery_ = discovery;
 
   if (!discovery) {
@@ -146,12 +172,19 @@ LIBATAPP_MACRO_API void atapp_endpoint::update_discovery(const etcd_discovery_no
   // 排序后重算, 这里直接读取缓存值, 每条消息的判断保持 O(1)
   const uint64_t current_inherited_labels_hash = owner_->get_bus_inherited_labels_hash();
   const etcd_data_version &current_version = discovery->get_version();
-  if ((0 != current_version.create_revision || 0 != current_version.modify_revision || 0 != current_version.version) &&
-      discovery_applied_version_.create_revision == current_version.create_revision &&
+  const bool has_version =
+      0 != current_version.create_revision || 0 != current_version.modify_revision || 0 != current_version.version;
+  if (has_version && discovery_applied_version_.create_revision == current_version.create_revision &&
       discovery_applied_version_.modify_revision == current_version.modify_revision &&
       discovery_applied_version_.version == current_version.version &&
       discovery_applied_inherited_labels_hash_ == current_inherited_labels_hash) {
     return;
+  }
+
+  // 无版本节点的原地更新由 PUT 或显式 update_discovery 通知。普通发送不能解除冷却。
+  if (notified || discovery_changed || has_version ||
+      discovery_applied_inherited_labels_hash_ != current_inherited_labels_hash) {
+    next_connect_timepoint_ = {};
   }
 
   discovery_applied_version_ = current_version;
@@ -238,21 +271,9 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
                                                                 gsl::span<const unsigned char> data,
                                                                 const atapp::protocol::atapp_metadata *metadata) {
   // Closing
-  app_id_t self_app_id = 0;
-  if (owner_ != nullptr) {
-    self_app_id = owner_->get_id();
-  }
-  if (closing_ || nullptr == owner_) {
-    do {
-      atapp_connection_handle *handle = get_ready_connection_handle();
-      atapp_connector_impl *connector = nullptr;
-      if (nullptr != handle) {
-        connector = handle->get_connector();
-      }
-
-      trigger_on_receive_forward_response(self_app_id, connector, handle, type, msg_sequence, EN_ATBUS_ERR_CLOSING,
-                                          data, metadata);
-    } while (false);
+  if ((flags_ & kClosing) != 0 || nullptr == owner_) {
+    trigger_on_receive_forward_response(get_ready_connection_handle(), type, msg_sequence, EN_ATBUS_ERR_CLOSING, data,
+                                        metadata);
     return EN_ATBUS_ERR_CLOSING;
   }
 
@@ -260,9 +281,9 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
     return EN_ATBUS_ERR_SUCCESS;
   }
 
-  // Has handle
+  bool first_message = pending_message_.empty();
   do {
-    if (!pending_message_.empty()) {
+    if (!first_message) {
       break;
     }
 
@@ -276,13 +297,20 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
       break;
     }
 
+    // 按 ID 或名称发送时，回调可能移除缓存中的最后一个强引用。
+    auto keep_alive = watcher_.lock();
     int32_t ret = connector->on_send_forward_request(handle, type, &msg_sequence, data, metadata);
     if (0 != ret) {
       // 连接错误直接走重试流程
       if (EN_ATBUS_ERR_ATNODE_NO_CONNECTION == ret || EN_ATBUS_ERR_ATNODE_INVALID_ID == ret) {
-        break;
+        if ((flags_ & kClosing) == 0) {
+          // 直发失败前，连接器回调可能已重入并入队。
+          first_message = pending_message_.empty();
+          break;
+        }
+        ret = EN_ATBUS_ERR_CLOSING;
       }
-      trigger_on_receive_forward_response(self_app_id, connector, handle, type, msg_sequence, ret, data, metadata);
+      trigger_on_receive_forward_response(handle, type, msg_sequence, ret, data, metadata);
     }
 
     return ret;
@@ -309,13 +337,7 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
   }
 
   if (failed_error_code != 0) {
-    atapp_connection_handle *handle = get_ready_connection_handle();
-    atapp_connector_impl *connector = nullptr;
-    if (nullptr != handle) {
-      connector = handle->get_connector();
-    }
-
-    trigger_on_receive_forward_response(self_app_id, connector, handle, type, msg_sequence, failed_error_code, data,
+    trigger_on_receive_forward_response(get_ready_connection_handle(), type, msg_sequence, failed_error_code, data,
                                         metadata);
     return failed_error_code;
   }
@@ -342,6 +364,13 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
 #endif
 
   add_waker(msg.expired_timepoint);
+  if ((flags_ & (kConnecting | kNotifyOnNextSend)) == (kConnecting | kNotifyOnNextSend)) {
+    // 只记录订阅后实际发生的入队，建连前已有的队列不触发通知。
+    flags_ |= kNotifyAfterBind;
+  } else if ((first_message || (flags_ & kNotifyOnNextSend) != 0) && has_connection_handle()) {
+    auto keep_alive = watcher_.lock();
+    notify_pending_messages_changed();
+  }
   return EN_ATBUS_ERR_SUCCESS;
 }
 
@@ -353,7 +382,8 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
   }
 
   int ret = 0;
-  if (pending_message_.empty()) {
+  // 建连时订阅的连接器还需要在首次入队失败或没有发送时检查空队列。
+  if ((flags_ & kRetrying) != 0 || (pending_message_.empty() && (flags_ & kNotifyOnNextSend) == 0)) {
     return ret;
   }
 
@@ -361,41 +391,33 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
     max_count = std::numeric_limits<int32_t>::max();
   }
 
-  atapp_connection_handle *handle = get_ready_connection_handle();
-  atapp_connector_impl *connector = nullptr;
-  if (nullptr != handle) {
-    connector = handle->get_connector();
-    FWLOGDEBUG("Retry send pending message to {:#x}({}) with connector {} and handle {}", get_id(), get_name(),
-               reinterpret_cast<const void *>(connector), reinterpret_cast<const void *>(handle));
+  // 外部回调可以移除端点、关闭连接或再次发送。
+  auto keep_alive = watcher_.lock();
+  flags_ |= kRetrying;
+  auto guard = gsl::finally([this]() { flags_ &= ~kRetrying; });
+  // 外层没有继续发送时，首次唤醒补发建连期间延迟的通知。
+  if ((flags_ & kNotifyAfterBind) != 0 && !pending_message_.empty() &&
+      pending_message_.back().expired_timepoint > tick_time) {
+    notify_pending_messages_changed();
   }
 
-  app_id_t self_app_id = 0;
-  if (owner_ != nullptr) {
-    self_app_id = owner_->get_id();
-  }
-
+  // 整批共用一个消息对象，交换数据缓冲区时不复制消息内容。
+  pending_message_t msg;
+  auto *handle = get_ready_connection_handle();
   while (!pending_message_.empty()) {
-    pending_message_t &msg = pending_message_.front();
-
-    int res = EN_ATBUS_ERR_NODE_TIMEOUT;
-    // Support to send data after reconnected
-    if (max_count > 0 && nullptr != handle && nullptr != connector) {
-      --max_count;
-      res = connector->on_send_forward_request(handle, msg.type, &msg.message_sequence,
-                                               gsl::span<const unsigned char>(msg.data.data(), msg.data.size()),
-                                               msg.metadata.get());
-    } else if (msg.expired_timepoint > tick_time || max_count <= 0) {
+    auto &front = pending_message_.front();
+    const bool expired = front.expired_timepoint <= tick_time;
+    auto *connector = nullptr != handle ? handle->get_connector() : nullptr;
+    if (!expired && (nullptr == connector || max_count <= 0)) {
       break;
     }
 
-    if (0 != res) {
-      trigger_on_receive_forward_response(self_app_id, connector, handle, msg.type, msg.message_sequence, res,
-                                          gsl::span<const unsigned char>(msg.data.data(), msg.data.size()),
-                                          msg.metadata.get());
-    }
-
-    ++ret;
-
+    // 先出队并更新统计，避免回调中的 reset 再次取消当前消息。
+    msg.type = front.type;
+    msg.message_sequence = front.message_sequence;
+    msg.data.swap(front.data);
+    msg.metadata = std::move(front.metadata);
+    pending_message_.pop_front();
     UTIL_LIKELY_IF (pending_message_size_ >= msg.data.size()) {
       pending_message_size_ -= msg.data.size();
     } else {
@@ -406,7 +428,22 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
       --pending_message_count_;
     }
 #endif
-    pending_message_.pop_front();
+    int res = EN_ATBUS_ERR_NODE_TIMEOUT;
+    if (!expired) {
+      --max_count;
+      res = connector->on_send_forward_request(handle, msg.type, &msg.message_sequence,
+                                               gsl::span<const unsigned char>(msg.data.data(), msg.data.size()),
+                                               msg.metadata.get());
+    }
+    if (0 != res) {
+      trigger_on_receive_forward_response(handle, msg.type, msg.message_sequence, res,
+                                          gsl::span<const unsigned char>(msg.data.data(), msg.data.size()),
+                                          msg.metadata.get());
+    }
+    ++ret;
+    if (handle == nullptr || 0 == refer_connections_.count(handle) || !handle->is_ready()) {
+      handle = get_ready_connection_handle();
+    }
   }
 
   if (pending_message_.empty()) {
@@ -414,8 +451,16 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
     pending_message_count_ = 0;
 #endif
+    notify_pending_messages_changed();
   } else if (nullptr != owner_) {
-    add_waker(pending_message_.front().expired_timepoint);
+    auto wake_timepoint = pending_message_.front().expired_timepoint;
+    if (max_count <= 0 && nullptr != get_ready_connection_handle()) {
+      auto next_tick_time = owner_->get_next_tick_time();
+      if (next_tick_time < wake_timepoint) {
+        wake_timepoint = next_tick_time;
+      }
+    }
+    add_waker(wake_timepoint);
   }
 
   return ret;
@@ -447,44 +492,61 @@ LIBATAPP_MACRO_API size_t atapp_endpoint::get_pending_message_count() const noex
 
 LIBATAPP_MACRO_API size_t atapp_endpoint::get_pending_message_size() const noexcept { return pending_message_size_; }
 
-void atapp_endpoint::cancel_pending_messages() {
-  atapp_connection_handle *handle = get_ready_connection_handle();
-  atapp_connector_impl *connector = nullptr;
-  if (nullptr != handle) {
-    connector = handle->get_connector();
+LIBATAPP_MACRO_API void atapp_endpoint::request_pending_message_notification() noexcept {
+  if ((flags_ & kClosing) == 0 && ((flags_ & kConnecting) != 0 || !pending_message_.empty())) {
+    flags_ |= kNotifyOnNextSend;
   }
+}
 
-  if (nullptr == connector) {
+void atapp_endpoint::notify_pending_messages_changed() {
+  // 建连期间的重入发送不能提前消费绑定后的通知。
+  if ((flags_ & kConnecting) != 0 || refer_connections_.empty()) {
+    return;
+  }
+  // 先消费本次请求，允许连接器在回调中再次订阅。
+  flags_ &= ~(kNotifyOnNextSend | kNotifyAfterBind);
+  if (1 == refer_connections_.size()) {
+    auto *connector = (*refer_connections_.begin())->get_connector();
+    if (connector != nullptr) {
+      connector->on_pending_messages_changed(*this);
+    }
     return;
   }
 
-  FWLOGDEBUG("atapp {:#x}({}) cancel pending message to {}({:#x}, {}) with connector {} and handle {}",
-             owner_->get_app_id(), owner_->get_app_name(), reinterpret_cast<const void *>(this), get_id(), get_name(),
-             reinterpret_cast<const void *>(connector), reinterpret_cast<const void *>(handle));
-
-  while (!pending_message_.empty()) {
-    const pending_message_t &msg = pending_message_.front();
-    trigger_on_receive_forward_response(
-        owner_->get_app_id(), connector, handle, msg.type, msg.message_sequence, EN_ATBUS_ERR_CLOSING,
-        gsl::span<const unsigned char>(msg.data.data(), msg.data.size()), msg.metadata.get());
-
-    UTIL_LIKELY_IF (pending_message_size_ >= msg.data.size()) {
-      pending_message_size_ -= msg.data.size();
-    } else {
-      pending_message_size_ = 0;
+  // app 持有连接器。先按实例去重，避免回调关闭句柄时使遍历失效。
+  std::unordered_set<atapp_connector_impl *> connectors;
+  for (auto *handle : refer_connections_) {
+    if (handle->get_connector() != nullptr) {
+      connectors.insert(handle->get_connector());
     }
-#if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
-    if (pending_message_count_ > 0) {
-      --pending_message_count_;
-    }
-#endif
-    pending_message_.pop_front();
+  }
+  for (auto *connector : connectors) {
+    connector->on_pending_messages_changed(*this);
+  }
+}
+
+void atapp_endpoint::cancel_pending_messages() {
+  if (pending_message_.empty()) {
+    return;
   }
 
+  if (nullptr != owner_) {
+    FWLOGDEBUG("atapp {:#x}({}) cancel pending message to {}({:#x}, {})", owner_->get_app_id(), owner_->get_app_name(),
+               reinterpret_cast<const void *>(this), get_id(), get_name());
+  }
+
+  std::list<pending_message_t> pending_messages;
+  pending_messages.swap(pending_message_);
   pending_message_size_ = 0;
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
   pending_message_count_ = 0;
 #endif
+
+  for (const pending_message_t &msg : pending_messages) {
+    trigger_on_receive_forward_response(
+        get_ready_connection_handle(), msg.type, msg.message_sequence, EN_ATBUS_ERR_CLOSING,
+        gsl::span<const unsigned char>(msg.data.data(), msg.data.size()), msg.metadata.get());
+  }
 }
 
 LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t atapp_endpoint::get_gc_timepoint() const noexcept {
@@ -500,19 +562,21 @@ LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t atapp_endpoint::ge
   return pending_message_.front().expired_timepoint;
 }
 
-void atapp_endpoint::trigger_on_receive_forward_response(app_id_t direct_source_id, atapp_connector_impl *connector,
-                                                         atapp_connection_handle *handle, int32_t type,
+void atapp_endpoint::trigger_on_receive_forward_response(atapp_connection_handle *handle, int32_t type,
                                                          uint64_t sequence, int32_t error_code,
                                                          gsl::span<const unsigned char> data,
                                                          const atapp::protocol::atapp_metadata *metadata) {
-  if (nullptr != connector && nullptr != handle) {
-    connector->on_receive_forward_response(direct_source_id, handle, type, sequence, error_code, data, metadata);
-    return;
-  }
-
   atframework::atapp::app *app = get_owner();
   if (nullptr == app) {
     return;
+  }
+
+  // 发送回调可能已关闭并释放句柄，此时直接通知应用层。
+  if (nullptr != handle && refer_connections_.count(handle) != 0) {
+    if (auto *connector = handle->get_connector()) {
+      connector->on_receive_forward_response(app->get_id(), handle, type, sequence, error_code, data, metadata);
+      return;
+    }
   }
 
   // notify app
@@ -523,14 +587,10 @@ void atapp_endpoint::trigger_on_receive_forward_response(app_id_t direct_source_
   msg.type = type;
 
   app::message_sender_t sender;
-  sender.direct_source_id = direct_source_id;
-  if (nullptr != handle) {
-    sender.remote = handle->get_endpoint();
-  }
-  if (nullptr != sender.remote) {
-    sender.id = sender.remote->get_id();
-    sender.name = sender.remote->get_name();
-  }
+  sender.direct_source_id = app->get_id();
+  sender.remote = this;
+  sender.id = get_id();
+  sender.name = get_name();
 
   app->trigger_event_on_forward_response(sender, msg, error_code);
 }

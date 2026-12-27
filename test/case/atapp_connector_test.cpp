@@ -1,13 +1,17 @@
 // Copyright 2026 atframework
 
 #include <atframe/atapp.h>
+#include <atframe/modules/service_discovery_module.h>
 
 #include <common/file_system.h>
+
+#include <gsl/util>
 
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -17,7 +21,8 @@
 
 #include "frame/test_macros.h"
 
-CASE_TEST(atapp_connector, retry_without_handle_does_not_redial_during_bind) {
+namespace {
+static void check_retry_during_bind(bool subscribe) {
   struct test_connector : atapp::atapp_connector_impl {
     explicit test_connector(atapp::app &owner) : atapp_connector_impl(owner) { register_protocol("retry"); }
 
@@ -30,14 +35,25 @@ CASE_TEST(atapp_connector, retry_without_handle_does_not_redial_during_bind) {
                              const atapp::atapp_connection_handle::ptr_t &handle) override {
       if (++attempts == 1) return -1;
       if (attempts == 2) {
+        if (subscribe_on_bind) {
+          endpoint.request_pending_message_notification();
+        }
+        get_owner()->trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, endpoint.get_discovery());
         const unsigned char payload[] = "nested";
         CASE_EXPECT_EQ(0, get_owner()->send_message(endpoint.get_id(), 101,
                                                     gsl::span<const unsigned char>{payload, sizeof(payload) - 1}));
+        CASE_EXPECT_TRUE(queue_sizes.empty());
       }
       pending = handle;
       return 0;
     }
 
+    void on_pending_messages_changed(atapp::atapp_endpoint &endpoint) override {
+      queue_sizes.push_back(endpoint.get_pending_message_count());
+    }
+
+    bool subscribe_on_bind = false;
+    std::vector<size_t> queue_sizes;
     int attempts = 0;
     atapp::atapp_connection_handle::ptr_t pending;
   };
@@ -49,6 +65,7 @@ CASE_TEST(atapp_connector, retry_without_handle_does_not_redial_during_bind) {
   atapp::app app;
   CASE_EXPECT_EQ(0, app.init(nullptr, 4, args, nullptr));
   auto connector = app.add_connector<test_connector>();
+  connector->subscribe_on_bind = subscribe;
   atapp::protocol::atapp_discovery info;
   info.set_id(2);
   info.add_listen("retry://localhost:1");
@@ -58,13 +75,747 @@ CASE_TEST(atapp_connector, retry_without_handle_does_not_redial_during_bind) {
   const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
   CASE_EXPECT_EQ(0, app.send_message(discovery, 99, data));
   CASE_EXPECT_EQ(1, connector->attempts);
+  // Same-tick retry after a failed connect without handle must be throttled.
+  CASE_EXPECT_EQ(0, app.send_message(info.id(), 100, data));
+  CASE_EXPECT_EQ(1, connector->attempts);
+
+#if !defined(NDEBUG)
+  auto restore_time = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::app::set_sys_now(atapp::app::get_sys_now() + app.get_configure_timer_interval());
+#else
+  auto deadline = atapp::app::get_sys_now() + app.get_configure_timer_interval();
+  while (atapp::app::get_sys_now() < deadline) {
+    CASE_THREAD_SLEEP_MS(2);
+    atfw::util::time::time_utility::update();
+  }
+#endif
+
   CASE_EXPECT_EQ(0, app.send_message(info.id(), 100, data));
   CASE_EXPECT_EQ(2, connector->attempts);
+  // Two queued messages, the nested send before binding, then the outer send after binding.
+  const auto expected = subscribe ? std::vector<size_t>{4} : std::vector<size_t>{};
+  CASE_EXPECT_TRUE(connector->queue_sizes == expected);
   CASE_EXPECT_EQ(0, app.send_message(discovery, 102, data));
   CASE_EXPECT_EQ(2, connector->attempts);
+  CASE_EXPECT_TRUE(connector->queue_sizes == expected);
   auto *endpoint = app.get_endpoint(info.id());
   CASE_EXPECT_TRUE(endpoint && endpoint->has_connection_handle());
-  if (endpoint) CASE_EXPECT_EQ(4u, endpoint->get_pending_message_count());
+  if (endpoint) CASE_EXPECT_EQ(5u, endpoint->get_pending_message_count());
+}
+
+struct pending_test_connector : atapp::atapp_connector_impl {
+  explicit pending_test_connector(atapp::app &owner) : atapp_connector_impl(owner) {
+    register_protocol("fail");
+    register_protocol("ready");
+  }
+
+  uint32_t get_address_type(const atbus::channel::channel_address_t &) const noexcept override {
+    return static_cast<uint32_t>(address_type_t::kDuplex);
+  }
+
+  int32_t on_start_connect(const atapp::etcd_discovery_node &, atapp::atapp_endpoint &,
+                           const atbus::channel::channel_address_t &addr,
+                           const atapp::atapp_connection_handle::ptr_t &handle) override {
+    ++attempts;
+    if (addr.scheme != "ready") {
+      return -1;
+    }
+    connection = handle;
+    connection->set_ready();
+    return 0;
+  }
+
+  int32_t on_send_forward_request(atapp::atapp_connection_handle *, int32_t type, uint64_t *,
+                                  gsl::span<const unsigned char>, const atapp::protocol::atapp_metadata *) override {
+    sent.push_back(type);
+    send_ticks.push_back(get_owner()->get_last_tick_time());
+    return on_send ? on_send() : 0;
+  }
+
+  void on_pending_messages_changed(atapp::atapp_endpoint &endpoint) override {
+    queue_sizes.push_back(endpoint.get_pending_message_count());
+    if (close_on_notification != nullptr) {
+      close_on_notification->close();
+    }
+  }
+
+  int attempts = 0;
+  std::function<int32_t()> on_send;
+  atapp::atapp_connection_handle *close_on_notification = nullptr;
+  std::vector<size_t> queue_sizes;
+  atapp::atapp_connection_handle::ptr_t connection;
+  std::vector<int32_t> sent;
+  std::vector<atfw::util::time::time_utility::raw_time_t> send_ticks;
+};
+
+struct pending_test_apps {
+  atapp::app app;
+  std::shared_ptr<pending_test_connector> connector;
+  atapp::protocol::atapp_discovery info;
+  atapp::etcd_discovery_node::ptr_t discovery;
+
+  template <class Connector = pending_test_connector>
+  bool init(const char *address = "fail://localhost:1") {
+    std::string path;
+    atfw::util::file_system::dirname(__FILE__, 0, path);
+    path += "/atapp_test_1.yaml";
+    const char *args[] = {"app", "-c", path.c_str(), "start"};
+    if (0 != app.init(nullptr, 4, args, nullptr)) return false;
+    connector = app.add_connector<Connector>();
+    info.set_id(0x902);
+    info.set_name("handleless-target");
+    info.add_listen(address);
+    discovery = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+    discovery->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
+    return connector != nullptr;
+  }
+};
+}  // namespace
+
+CASE_TEST(atapp_connector, retry_without_handle_does_not_redial_during_bind) { check_retry_during_bind(false); }
+
+CASE_TEST(atapp_connector, subscribe_during_bind_preserves_reentry_guard) { check_retry_during_bind(true); }
+
+#if !defined(NDEBUG)
+CASE_TEST(atapp_connector, subscribed_nested_enqueue_without_outer_send) {
+  struct waiting_connector : pending_test_connector {
+    using pending_test_connector::pending_test_connector;
+
+    int32_t on_start_connect(const atapp::etcd_discovery_node &, atapp::atapp_endpoint &endpoint,
+                             const atbus::channel::channel_address_t &,
+                             const atapp::atapp_connection_handle::ptr_t &handle) override {
+      connection = handle;
+      endpoint.request_pending_message_notification();
+      const unsigned char data[] = "nested";
+      CASE_EXPECT_EQ(
+          0, get_owner()->send_message(endpoint.get_id(), 110, gsl::span<const unsigned char>{data, sizeof(data) - 1}));
+      CASE_EXPECT_TRUE(queue_sizes.empty());
+      return 0;
+    }
+
+    void on_pending_messages_changed(atapp::atapp_endpoint &endpoint) override {
+      pending_test_connector::on_pending_messages_changed(endpoint);
+      if (endpoint.get_pending_message_count() != 0) connection->set_ready();
+    }
+  };
+
+  pending_test_apps fixture;
+  const bool initialized = fixture.init<waiting_connector>("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  auto &app = fixture.app;
+  auto ep = app.mutable_endpoint(fixture.discovery);
+  CASE_EXPECT_TRUE(ep != nullptr && ep->has_connection_handle());
+  if (!ep) return;
+  atapp::app::set_sys_now(app.get_next_tick_time());
+  app.tick();
+  CASE_EXPECT_TRUE(fixture.connector->queue_sizes == std::vector<size_t>({1, 0}));
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({110}));
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+}
+#endif
+
+CASE_TEST(atapp_connector, pending_notifications_follow_bound_connectors) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto ep = fixture.app.mutable_endpoint(fixture.discovery);
+  auto &connector = *fixture.connector;
+  CASE_EXPECT_TRUE(ep != nullptr && connector.connection != nullptr);
+  if (ep == nullptr || connector.connection == nullptr) return;
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  auto send = [&](int32_t type) { return fixture.app.send_message(ep->get_id(), type, data); };
+  CASE_EXPECT_EQ(0, send(200));
+  CASE_EXPECT_TRUE(connector.queue_sizes.empty());
+  connector.connection->set_unready();
+  CASE_EXPECT_EQ(0, send(201));
+  CASE_EXPECT_EQ(0, send(202));
+  CASE_EXPECT_TRUE(connector.queue_sizes == std::vector<size_t>({1}));
+
+  atapp::atapp_connection_handle extra;
+  ep->add_connection_handle(extra);
+#if !defined(LIBATAPP_MACRO_API_DLL) || !LIBATAPP_MACRO_API_DLL
+  // Only static builds can bind extra connectors through the library's internal helper.
+  pending_test_connector other(fixture.app);
+  atapp::atapp_connection_handle other_handle;
+  atapp::atapp_connector_bind_helper::bind(extra, connector);
+  atapp::atapp_connector_bind_helper::bind(other_handle, other);
+  ep->add_connection_handle(other_handle);
+#endif
+  connector.close_on_notification = &extra;
+  ep->request_pending_message_notification();
+  CASE_EXPECT_EQ(0, send(203));
+  connector.close_on_notification = nullptr;
+  CASE_EXPECT_TRUE(extra.get_endpoint() == nullptr);
+  CASE_EXPECT_EQ(0, send(204));
+  CASE_EXPECT_TRUE(connector.queue_sizes == std::vector<size_t>({1, 3}));
+  connector.connection->set_ready();
+  CASE_EXPECT_EQ(1, ep->retry_pending_messages(fixture.app.get_last_tick_time(), 1));
+  CASE_EXPECT_TRUE(connector.queue_sizes == std::vector<size_t>({1, 3}));
+  CASE_EXPECT_EQ(3, ep->retry_pending_messages(fixture.app.get_last_tick_time()));
+  CASE_EXPECT_EQ(0, ep->retry_pending_messages(fixture.app.get_last_tick_time()));
+  CASE_EXPECT_TRUE(connector.queue_sizes == std::vector<size_t>({1, 3, 0}));
+  CASE_EXPECT_TRUE(connector.sent == std::vector<int32_t>({200, 201, 202, 203, 204}));
+#if !defined(LIBATAPP_MACRO_API_DLL) || !LIBATAPP_MACRO_API_DLL
+  CASE_EXPECT_TRUE(other.queue_sizes == std::vector<size_t>({3, 0}));
+#endif
+}
+
+CASE_TEST(atapp_connector, reentrant_enqueue_during_failed_send_notifies_once) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto ep = fixture.app.mutable_endpoint(fixture.discovery);
+  auto &connector = *fixture.connector;
+  CASE_EXPECT_TRUE(ep && connector.connection);
+  if (!ep || !connector.connection) return;
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  connector.on_send = [&]() {
+    connector.connection->set_unready();
+    CASE_EXPECT_EQ(0, fixture.app.send_message(ep->get_id(), 202, data));
+    return EN_ATBUS_ERR_ATNODE_NO_CONNECTION;
+  };
+  CASE_EXPECT_EQ(0, fixture.app.send_message(ep->get_id(), 201, data));
+  connector.on_send = nullptr;
+  CASE_EXPECT_EQ(2u, ep->get_pending_message_count());
+  CASE_EXPECT_TRUE(connector.queue_sizes == std::vector<size_t>({1}));
+  connector.connection->set_ready();
+  CASE_EXPECT_EQ(2, ep->retry_pending_messages(fixture.app.get_last_tick_time()));
+  // 202 was queued before the failed attempt at 201 returned.
+  CASE_EXPECT_TRUE(connector.sent == std::vector<int32_t>({201, 202, 201}));
+  CASE_EXPECT_TRUE(connector.queue_sizes == std::vector<size_t>({1, 0}));
+}
+
+CASE_TEST(atapp_connector, nested_retry_notifies_empty_once) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto ep = app.mutable_endpoint(fixture.discovery);
+  auto &connector = *fixture.connector;
+  CASE_EXPECT_TRUE(ep && connector.connection);
+  if (!ep || !connector.connection) return;
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  connector.connection->set_unready();
+  CASE_EXPECT_EQ(0, app.send_message(ep->get_id(), 201, data));
+  CASE_EXPECT_EQ(0, app.send_message(ep->get_id(), 202, data));
+  connector.connection->set_ready();
+  connector.on_send = [&]() {
+    if (connector.sent.size() == 1) CASE_EXPECT_EQ(0, ep->retry_pending_messages(app.get_last_tick_time()));
+    return 0;
+  };
+  CASE_EXPECT_EQ(2, ep->retry_pending_messages(app.get_last_tick_time()));
+  connector.on_send = nullptr;
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+  CASE_EXPECT_TRUE(connector.sent == std::vector<int32_t>({201, 202}));
+  CASE_EXPECT_TRUE(connector.queue_sizes == std::vector<size_t>({1, 0}));
+}
+
+CASE_TEST(atapp_connector, stale_discovery_cannot_undo_rename) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto &registry = app.get_service_discovery_module()->get_global_discovery();
+  auto info = fixture.info;
+  atapp::etcd_data_version version;
+  version.create_revision = 1;
+  auto publish = [&]() {
+    auto node = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+    ++version.version;
+    ++version.modify_revision;
+    node->copy_from(info, version, 0);
+    registry.add_node(node);
+    app.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, node);
+    return node;
+  };
+  auto saved = publish();
+  auto ep = app.mutable_endpoint(saved);
+  CASE_EXPECT_TRUE(ep != nullptr && !ep->has_connection_handle());
+  if (!ep) return;
+  info.set_name("renamed");
+  info.set_listen(0, "ready://localhost:2");
+  auto current = publish();
+  const unsigned char payload[] = "work";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, app.send_message(saved, 101, data));
+  CASE_EXPECT_TRUE(ep->get_discovery() == current);
+  CASE_EXPECT_EQ(ep.get(), app.get_endpoint("renamed"));
+  CASE_EXPECT_TRUE(app.get_endpoint(fixture.info.name()) == nullptr);
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_ATNODE_NOT_FOUND, app.send_message(fixture.info.name(), 102, data));
+
+  // Reuse the old name for another ID, then recreate the original endpoint from the stale snapshot.
+  app.remove_endpoint(fixture.info.id());
+  info = fixture.info;
+  info.set_id(0x903);
+  auto other = app.mutable_endpoint(publish());
+  CASE_EXPECT_TRUE(other != nullptr);
+  CASE_EXPECT_EQ(0, app.send_message(saved, 103, data));
+  auto *recreated = app.get_endpoint(fixture.info.id());
+  CASE_EXPECT_TRUE(recreated != nullptr && recreated->get_discovery() == current);
+  CASE_EXPECT_EQ(recreated, app.get_endpoint("renamed"));
+  CASE_EXPECT_EQ(other.get(), app.get_endpoint(fixture.info.name()));
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({101, 103}));
+}
+
+CASE_TEST(atapp_connector, reconnect_old_id_preserves_replacement_name) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto &registry = app.get_service_discovery_module()->get_global_discovery();
+  registry.add_node(fixture.discovery);
+  auto old = app.mutable_endpoint(fixture.discovery);
+  CASE_EXPECT_TRUE(old != nullptr && !old->has_connection_handle());
+  if (old == nullptr) return;
+
+  auto info = fixture.info;
+  info.set_id(0x903);
+  info.set_listen(0, "ready://localhost:2");
+  auto replacement = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  replacement->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
+  registry.add_node(replacement);
+  app.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, replacement);
+  const unsigned char payload[] = "work";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, app.send_message(replacement, 101, data));
+  auto *current = app.get_endpoint(info.id());
+  CASE_EXPECT_TRUE(current != nullptr && current != old.get());
+  CASE_EXPECT_EQ(current, app.get_endpoint(info.name()));
+
+#if !defined(NDEBUG)
+  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::app::set_sys_now(atapp::app::get_sys_now() + app.get_configure_timer_interval());
+  app.tick();
+#endif
+  CASE_EXPECT_EQ(0, app.send_message(fixture.info.id(), 102, data));
+  CASE_EXPECT_EQ(current, app.get_endpoint(info.name()));
+  CASE_EXPECT_EQ(0, app.send_message(info.name(), 103, data));
+  CASE_EXPECT_EQ(1u, old->get_pending_message_count());
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({101, 103}));
+
+  // An explicit PUT can transfer the name back to the old ID.
+  registry.add_node(fixture.discovery);
+  app.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, fixture.discovery);
+  CASE_EXPECT_EQ(old.get(), app.get_endpoint(info.name()));
+}
+
+#if !defined(NDEBUG)
+CASE_TEST(atapp_connector, stale_discovery_after_gc_preserves_replacement_name) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  auto &app = fixture.app;
+  auto &registry = app.get_service_discovery_module()->get_global_discovery();
+  registry.add_node(fixture.discovery);
+  const unsigned char payload[] = "work";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, app.send_message(fixture.discovery, 100, data));
+  auto *old = app.get_endpoint(fixture.info.id());
+  CASE_EXPECT_TRUE(old != nullptr);
+  if (old == nullptr) return;
+  const auto gc = old->get_gc_timepoint();
+  auto info = fixture.info;
+  info.set_id(0x903);
+  info.set_listen(0, "ready://localhost:2");
+  auto replacement = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  replacement->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
+  registry.add_node(replacement);
+  app.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, replacement);
+  CASE_EXPECT_EQ(0, app.send_message(replacement, 101, data));
+  atapp::app::set_sys_now(gc);
+  app.tick();
+  CASE_EXPECT_TRUE(app.get_endpoint(fixture.info.id()) == nullptr);
+  CASE_EXPECT_TRUE(registry.get_node_by_name(info.name()) == replacement);
+
+  // A retained discovery snapshot may address the old ID, but cannot transfer the name back.
+  CASE_EXPECT_EQ(0, app.send_message(fixture.discovery, 102, data));
+  CASE_EXPECT_EQ(0, app.send_message(info.name(), 103, data));
+  CASE_EXPECT_EQ(app.get_endpoint(info.id()), app.get_endpoint(info.name()));
+  auto *recreated = app.get_endpoint(fixture.info.id());
+  CASE_EXPECT_TRUE(recreated != nullptr && recreated->get_pending_message_count() == 1);
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({101, 103}));
+}
+#endif
+
+CASE_TEST(atapp_connector, remove_endpoint_during_start_connect) {
+  struct removing_connector : pending_test_connector {
+    using pending_test_connector::pending_test_connector;
+
+    int32_t on_start_connect(const atapp::etcd_discovery_node &discovery, atapp::atapp_endpoint &endpoint,
+                             const atbus::channel::channel_address_t &addr,
+                             const atapp::atapp_connection_handle::ptr_t &handle) override {
+      const auto result = pending_test_connector::on_start_connect(discovery, endpoint, addr, handle);
+      get_owner()->remove_endpoint(endpoint.get_id());
+      return result;
+    }
+
+    int32_t on_close_connection(atapp::atapp_connection_handle &handle) override {
+      CASE_EXPECT_TRUE(handle.is_closing());
+      CASE_EXPECT_TRUE(handle.get_endpoint() == nullptr);
+      connection.reset();
+      return 0;
+    }
+  };
+
+  for (bool ready : {true, false}) {
+    pending_test_apps fixture;
+    const bool initialized = fixture.init<removing_connector>(ready ? "ready://localhost:1" : "fail://localhost:1");
+    CASE_EXPECT_TRUE(initialized);
+    if (!initialized) return;
+    auto &app = fixture.app;
+    fixture.info.add_listen(ready ? "ready://localhost:2" : "fail://localhost:2");
+    fixture.discovery->copy_from(fixture.info, atapp::etcd_discovery_node::node_version(), 0);
+    int responses = 0;
+    auto restore = gsl::finally([&]() { app.set_evt_on_forward_response(nullptr); });
+    app.set_evt_on_forward_response(
+        [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &msg, int32_t err) {
+          CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, err);
+          CASE_EXPECT_EQ(fixture.info.id(), sender.id);
+          CASE_EXPECT_EQ(201, msg.type);
+          ++responses;
+          return 0;
+        });
+    const unsigned char payload[] = "cancel";
+    CASE_EXPECT_EQ(
+        EN_ATBUS_ERR_CLOSING,
+        app.send_message(fixture.discovery, 201, gsl::span<const unsigned char>{payload, sizeof(payload) - 1}));
+    CASE_EXPECT_EQ(1, fixture.connector->attempts);
+    CASE_EXPECT_TRUE(fixture.connector->sent.empty());
+    CASE_EXPECT_TRUE(fixture.connector->connection == nullptr);
+    CASE_EXPECT_TRUE(app.get_endpoint(fixture.info.id()) == nullptr);
+    CASE_EXPECT_TRUE(app.get_endpoint(fixture.info.name()) == nullptr);
+    CASE_EXPECT_EQ(1, responses);
+  }
+}
+
+CASE_TEST(atapp_connector, immediate_send_removes_endpoint) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto ep = app.mutable_endpoint(fixture.discovery);
+  CASE_EXPECT_TRUE(ep && ep->get_ready_connection_handle());
+  if (!ep || !ep->get_ready_connection_handle()) return;
+  atapp::atapp_endpoint::weak_ptr_t observer = ep;
+  ep.reset();
+  const unsigned char payload[] = "direct";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  fixture.connector->on_send = [&]() {
+    app.remove_endpoint(fixture.info.id());
+    CASE_EXPECT_FALSE(observer.expired());
+    return 0;
+  };
+  CASE_EXPECT_EQ(0, app.send_message(fixture.info.id(), 201, data));
+  CASE_EXPECT_TRUE(observer.expired());
+
+  // Keep a reference to check that a retryable error never requeues on the removed endpoint.
+  ep = app.mutable_endpoint(fixture.discovery);
+  CASE_EXPECT_TRUE(ep && ep->get_ready_connection_handle());
+  if (!ep || !ep->get_ready_connection_handle()) return;
+  int responses = 0;
+  auto restore = gsl::finally([&]() { app.set_evt_on_forward_response(nullptr); });
+  app.set_evt_on_forward_response(
+      [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &msg, int32_t err) {
+        CASE_EXPECT_EQ(ep.get(), sender.remote);
+        CASE_EXPECT_EQ(202, msg.type);
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, err);
+        ++responses;
+        return 0;
+      });
+  fixture.connector->on_send = [&]() {
+    app.remove_endpoint(fixture.info.name());
+    return EN_ATBUS_ERR_ATNODE_NO_CONNECTION;
+  };
+  CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, app.send_message(fixture.info.name(), 202, data));
+  CASE_EXPECT_TRUE(app.get_endpoint(fixture.info.id()) == nullptr);
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+  CASE_EXPECT_EQ(1, responses);
+}
+
+CASE_TEST(atapp_connector, send_callback_releases_handle_during_retry) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto ep = app.mutable_endpoint(fixture.discovery);
+  auto &connector = *fixture.connector;
+  CASE_EXPECT_TRUE(ep && connector.connection);
+  if (!ep || !connector.connection) return;
+  connector.connection->set_unready();
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, app.send_message(ep->get_id(), 201, data));
+  CASE_EXPECT_EQ(0, app.send_message(ep->get_id(), 202, data));
+  std::vector<int32_t> failed;
+  auto restore = gsl::finally([&]() { app.set_evt_on_forward_response(nullptr); });
+  app.set_evt_on_forward_response(
+      [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &msg, int32_t err) {
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, err);
+        CASE_EXPECT_EQ(ep.get(), sender.remote);
+        failed.push_back(msg.type);
+        return 0;
+      });
+  connector.on_send = [&]() {
+    connector.connection.reset();
+    return EN_ATBUS_ERR_CLOSING;
+  };
+  connector.connection->set_ready();
+  CASE_EXPECT_EQ(1, ep->retry_pending_messages(app.get_last_tick_time()));
+  CASE_EXPECT_FALSE(ep->has_connection_handle());
+  CASE_EXPECT_EQ(1u, ep->get_pending_message_count());
+  CASE_EXPECT_TRUE(failed == std::vector<int32_t>({201}));
+  connector.on_send = nullptr;
+  CASE_EXPECT_EQ(0, app.send_message(ep->get_id(), 203, data));
+  CASE_EXPECT_EQ(2, ep->retry_pending_messages(app.get_last_tick_time()));
+  CASE_EXPECT_TRUE(connector.sent == std::vector<int32_t>({201, 202, 203}));
+  CASE_EXPECT_EQ(1u, failed.size());
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+}
+
+CASE_TEST(atapp_connector, timeout_callback_removes_endpoint_once) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  auto ep = app.mutable_endpoint(fixture.discovery);
+  CASE_EXPECT_TRUE(ep != nullptr);
+  if (!ep) return;
+  uint64_t first = 750, second = 751;
+  CASE_EXPECT_EQ(0, app.send_message(fixture.info.id(), 201, data, &first));
+  CASE_EXPECT_EQ(0, app.send_message(fixture.info.id(), 202, data, &second));
+  std::vector<uint64_t> sequences;
+  auto restore = gsl::finally([&]() { app.set_evt_on_forward_response(nullptr); });
+  app.set_evt_on_forward_response([&](atapp::app &owner, const atapp::app::message_sender_t &sender,
+                                      const atapp::app::message_t &msg, int32_t err) {
+    sequences.push_back(msg.message_sequence);
+    CASE_EXPECT_EQ(ep.get(), sender.remote);
+    if (msg.message_sequence == first) {
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_NODE_TIMEOUT, err);
+      CASE_EXPECT_EQ(1u, ep->get_pending_message_count());
+      CASE_EXPECT_EQ(data.size(), ep->get_pending_message_size());
+      owner.remove_endpoint(sender.id);
+    } else {
+      CASE_EXPECT_EQ(second, msg.message_sequence);
+      CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, err);
+    }
+    CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+    CASE_EXPECT_EQ(0u, ep->get_pending_message_size());
+    CASE_EXPECT_EQ("pending", std::string(reinterpret_cast<const char *>(msg.data.data()), msg.data.size()));
+    return 0;
+  });
+  const auto deadline = ep->get_next_pending_message_timeout();
+  CASE_EXPECT_EQ(1, ep->retry_pending_messages(deadline));
+  CASE_EXPECT_EQ(2u, sequences.size());
+  if (sequences.size() == 2u) {
+    CASE_EXPECT_EQ(first, sequences[0]);
+    CASE_EXPECT_EQ(second, sequences[1]);
+  }
+  CASE_EXPECT_TRUE(app.get_endpoint(fixture.info.id()) == nullptr);
+  CASE_EXPECT_EQ(0, ep->retry_pending_messages(deadline));
+}
+
+CASE_TEST(atapp_connector, unversioned_discovery_refresh_reopens_failed_dial) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, app.send_message(fixture.discovery, 201, data));
+  CASE_EXPECT_EQ(0, app.send_message(fixture.info.id(), 202, data));
+  CASE_EXPECT_EQ(1, fixture.connector->attempts);
+  fixture.info.set_listen(0, "ready://localhost:2");
+  fixture.discovery->copy_from(fixture.info, atapp::etcd_discovery_node::node_version(), 0);
+  app.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, fixture.discovery);
+  CASE_EXPECT_EQ(0, app.send_message(fixture.info.name(), 203, data));
+  CASE_EXPECT_EQ(2, fixture.connector->attempts);
+  auto *ep = app.get_endpoint(fixture.info.id());
+  CASE_EXPECT_TRUE(ep != nullptr && ep->get_ready_connection_handle() != nullptr);
+  if (ep == nullptr) return;
+  CASE_EXPECT_EQ(3, ep->retry_pending_messages(app.get_last_tick_time()));
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({201, 202, 203}));
+}
+
+#if !defined(NDEBUG)
+CASE_TEST(atapp_connector, ready_queue_skips_expired_and_reschedules_remaining_messages) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  std::vector<int32_t> expired;
+  auto restore = gsl::finally([&]() {
+    app.set_evt_on_forward_response(nullptr);
+    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  });
+  app.set_evt_on_forward_response(
+      [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &msg, int32_t err) {
+        CASE_EXPECT_EQ(fixture.info.id(), sender.id);
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_NODE_TIMEOUT, err);
+        expired.push_back(msg.type);
+        return 0;
+      });
+  app.tick();
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, app.send_message(fixture.discovery, 201, data));
+  auto *ep = app.get_endpoint(fixture.info.id());
+  CASE_EXPECT_TRUE(ep != nullptr);
+  if (ep == nullptr) return;
+  const auto deadline = ep->get_next_pending_message_timeout();
+  atapp::app::set_sys_now(deadline - std::chrono::seconds(1));
+  app.tick();
+  // Fill one send batch plus one more message. Only the next tick can drain the remainder.
+  const int32_t limit = app.get_origin_configure().bus().loop_times();
+  CASE_EXPECT_GT(limit, 0);
+  if (limit <= 0) return;
+  std::vector<int32_t> expected;
+  for (int32_t i = 0; i < limit; ++i) {
+    uint64_t sequence = static_cast<uint64_t>(i + 1);
+    CASE_EXPECT_EQ(0, ep->push_forward_message(202 + i, sequence, data, nullptr));
+    expected.push_back(202 + i);
+  }
+  fixture.info.set_listen(0, "ready://localhost:2");
+  fixture.discovery->copy_from(fixture.info, atapp::etcd_discovery_node::node_version(), 0);
+  CASE_EXPECT_EQ(0, app.send_message(fixture.discovery, 202 + limit, data));
+  CASE_EXPECT_TRUE(ep->get_ready_connection_handle() != nullptr);
+  atapp::app::set_sys_now(deadline);
+  app.tick();
+  CASE_EXPECT_TRUE(expired == std::vector<int32_t>({201}));
+  // tick() may run several rounds. Check the recorded tick times instead of wall-clock speed.
+  atapp::app::set_sys_now(app.get_next_tick_time());
+  app.tick();
+  expected.push_back(202 + limit);
+  CASE_EXPECT_TRUE(fixture.connector->sent == expected);
+  const auto &ticks = fixture.connector->send_ticks;
+  CASE_EXPECT_EQ(expected.size(), ticks.size());
+  if (ticks.size() == expected.size()) {
+    CASE_EXPECT_TRUE(ticks.front() == ticks[limit - 1]);
+    CASE_EXPECT_TRUE(ticks.back() >= ticks.front() + app.get_configure_timer_interval());
+  }
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_size());
+}
+#endif
+
+CASE_TEST(atapp_connector, handleless_pending_timeout_gc_and_cancel_preserve_sender) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto &info = fixture.info;
+  auto &discovery = fixture.discovery;
+
+  struct response_record {
+    uint64_t sender_id = 0;
+    std::string sender_name;
+    const atapp::atapp_endpoint *remote = nullptr;
+    int32_t type = 0;
+    int32_t error_code = 0;
+  };
+  std::vector<response_record> responses;
+  auto restore = gsl::finally([&]() {
+    app.set_evt_on_forward_response(nullptr);
+#if !defined(NDEBUG)
+    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+#endif
+  });
+  app.set_evt_on_forward_response(
+      [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &msg, int32_t err) {
+        responses.push_back({sender.id, std::string(sender.name), sender.remote, msg.type, err});
+        return 0;
+      });
+
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+
+  // Explicit removal without any handle/connector must notify EN_ATBUS_ERR_CLOSING with sender info.
+  CASE_EXPECT_EQ(0, app.send_message(discovery, 201, data));
+  auto *ep = app.get_endpoint(info.id());
+  CASE_EXPECT_TRUE(ep != nullptr && !ep->has_connection_handle());
+  if (ep == nullptr) return;
+  CASE_EXPECT_EQ(1u, ep->get_pending_message_count());
+  app.remove_endpoint(info.id());
+  CASE_EXPECT_EQ(1u, responses.size());
+  if (responses.size() == 1u) {
+    CASE_EXPECT_EQ(info.id(), responses[0].sender_id);
+    CASE_EXPECT_EQ(info.name(), responses[0].sender_name);
+    CASE_EXPECT_EQ(ep, responses[0].remote);
+    CASE_EXPECT_EQ(201, responses[0].type);
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, responses[0].error_code);
+  }
+
+#if !defined(NDEBUG)
+  responses.clear();
+  // The old endpoint's weak waker must not block its replacement.
+  CASE_EXPECT_EQ(0, app.send_message(discovery, 202, data));
+  ep = app.get_endpoint(info.id());
+  CASE_EXPECT_TRUE(ep != nullptr && !ep->has_connection_handle());
+  if (ep == nullptr) return;
+  const auto gc_time = ep->get_gc_timepoint();
+
+  // First message expires without handle -> sender info must still be populated.
+  atapp::app::set_sys_now(ep->get_next_pending_message_timeout());
+  app.tick();
+  CASE_EXPECT_EQ(1u, responses.size());
+  if (responses.size() == 1u) {
+    CASE_EXPECT_EQ(info.id(), responses[0].sender_id);
+    CASE_EXPECT_EQ(info.name(), responses[0].sender_name);
+    CASE_EXPECT_EQ(ep, responses[0].remote);
+    CASE_EXPECT_EQ(202, responses[0].type);
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_NODE_TIMEOUT, responses[0].error_code);
+  }
+
+  // Enqueue a second message right before GC timepoint -> GC must wait for pending expiry.
+  const auto before_gc = gc_time - std::chrono::seconds(2);
+  atapp::app::set_sys_now(before_gc);
+  app.tick();
+  CASE_EXPECT_EQ(ep, app.get_endpoint(info.id()));
+  if (ep != app.get_endpoint(info.id())) return;
+  CASE_EXPECT_EQ(0, app.send_message(info.id(), 203, data));
+  CASE_EXPECT_EQ(1u, ep->get_pending_message_count());
+  const auto deadline = ep->get_next_pending_message_timeout();
+  CASE_EXPECT_TRUE(deadline > gc_time);
+
+  atapp::app::set_sys_now(gc_time);
+  app.tick();
+  CASE_EXPECT_EQ(ep, app.get_endpoint(info.id()));
+  if (ep != app.get_endpoint(info.id())) return;
+  CASE_EXPECT_EQ(1u, ep->get_pending_message_count());
+  CASE_EXPECT_EQ(1u, responses.size());
+
+  // Once the pending message times out, GC immediately reclaims the idle endpoint.
+  atapp::app::set_sys_now(deadline);
+  app.tick();
+  CASE_EXPECT_EQ(2u, responses.size());
+  if (responses.size() == 2u) {
+    CASE_EXPECT_EQ(info.id(), responses[1].sender_id);
+    CASE_EXPECT_EQ(info.name(), responses[1].sender_name);
+    CASE_EXPECT_EQ(203, responses[1].type);
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_NODE_TIMEOUT, responses[1].error_code);
+  }
+  CASE_EXPECT_TRUE(app.get_endpoint(info.id()) == nullptr);
+#endif
 }
 
 CASE_TEST(atapp_connector, get_address_type) {

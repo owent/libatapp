@@ -48,6 +48,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
                                                      const atapp::protocol::atapp_metadata *metadata) override;
 
   LIBATAPP_MACRO_API void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &) override;
+  LIBATAPP_MACRO_API void on_pending_messages_changed(atapp_endpoint &endpoint) override;
 
   static LIBATAPP_MACRO_API bool check_address_connectable(const atbus::channel::channel_address_t &addr,
                                                            const etcd_discovery_node &discovery) noexcept;
@@ -111,7 +112,8 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   void set_handle_waiting_discovery(const atbus_connection_handle_ptr_t &handle);
   void resume_handle_discovery(const etcd_discovery_node &discovery);
   void set_handle_ready(const atbus_connection_handle_ptr_t &handle);
-  void set_handle_unready(const atbus_connection_handle_ptr_t &handle);
+  void set_handle_unready(const atbus_connection_handle_ptr_t &handle, bool proxy_disconnected = false);
+  bool refresh_proxy_route(const atbus_connection_handle_ptr_t &handle, bool upstream_changed);
 
   bool need_timer(const atbus_connection_handle_ptr_t &handle) const noexcept;
   void update_timer(const atbus_connection_handle_ptr_t &handle, atfw::util::time::time_utility::raw_time_t timeout);
@@ -145,8 +147,12 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
                                                 const atapp_connection_handle::ptr_t &handle);
 
   void remove_connection_handle(const handle_map_t::iterator &iter);
+  void stop_reconnect(atbus_connection_handle_ptr_t handle);
 
-  bool bind_connection_handle_proxy(atbus_connection_handle_data &target, atbus_connection_handle_data &proxy);
+  bool try_bind_connection_handle_proxy(const atbus_connection_handle_ptr_t &target,
+                                        const atbus_connection_handle_ptr_t &proxy);
+
+  bool bind_connection_handle_proxy(const atbus_connection_handle_ptr_t &target, atbus_connection_handle_data &proxy);
 
   atbus_connection_handle_ptr_t unbind_connection_handle_proxy(atbus_connection_handle_data &target);
   void release_idle_proxy(const atbus_connection_handle_ptr_t &proxy);
@@ -156,7 +162,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   atbus::topology_data::ptr_t atbus_topology_data_;
   atbus::topology_policy_rule atbus_topology_policy_rule_;
   atbus::bus_id_t last_connect_bus_id_;
-  const atapp_connection_handle *last_connect_handle_;
+  atapp_connection_handle::weak_ptr_t last_connect_handle_;
   int32_t last_connect_result_;
 };
 

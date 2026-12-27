@@ -730,6 +730,7 @@ class app {
   int32_t process_custom_timers();
 
   atapp_endpoint::ptr_t auto_mutable_self_endpoint();
+  atapp_endpoint::ptr_t index_endpoint(const atapp::protocol::atapp_discovery &info, bool create);
 
   static void parse_environment_log_categories_into(atapp::protocol::atapp_log &dst,
                                                     gsl::string_view load_environemnt_prefix,

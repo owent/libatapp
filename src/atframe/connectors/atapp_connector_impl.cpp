@@ -284,6 +284,8 @@ LIBATAPP_MACRO_API void atapp_connector_impl::on_receive_forward_response(
 LIBATAPP_MACRO_API void atapp_connector_impl::on_discovery_event(etcd_discovery_action_t,
                                                                  const etcd_discovery_node::ptr_t &) {}
 
+LIBATAPP_MACRO_API void atapp_connector_impl::on_pending_messages_changed(atapp_endpoint &) {}
+
 LIBATAPP_MACRO_API const atapp_connector_impl::protocol_set_t &atapp_connector_impl::get_support_protocols()
     const noexcept {
   return support_protocols_;

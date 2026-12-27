@@ -186,6 +186,13 @@ class LIBATAPP_MACRO_API_SYMBOL_VISIBLE atapp_connector_impl {
 
   LIBATAPP_MACRO_API virtual void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &);
 
+  /**
+   * @brief Called once per bound connector when the first message is queued or retry drains the queue.
+   * @note An endpoint can also request a one-shot notification on the next successful enqueue.
+   *       A request during connect also reports an empty queue on the first wake if no message was queued.
+   */
+  LIBATAPP_MACRO_API virtual void on_pending_messages_changed(atapp_endpoint &endpoint);
+
   LIBATAPP_MACRO_API const protocol_set_t &get_support_protocols() const noexcept;
 
   ATFW_UTIL_FORCEINLINE app *ATFW_UTIL_MACRO_NONNULL get_owner() const noexcept { return owner_; }

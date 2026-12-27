@@ -20,15 +20,14 @@
 #include <unordered_set>
 #include <vector>
 
-#include "atframe/atapp_conf.h"
 #include "atframe/atapp_common_types.h"
+#include "atframe/atapp_conf.h"
 #include "atframe/etcdcli/etcd_discovery.h"
 
 LIBATAPP_MACRO_NAMESPACE_BEGIN
 class app;
 class atapp_connection_handle;
 class atapp_endpoint;
-class atapp_connector_impl;
 
 struct atapp_endpoint_bind_helper {
   // This API is used by inner system and will not be exported, do not call it directly
@@ -57,7 +56,12 @@ class atapp_endpoint {
    private:
     friend class app;
     static void close(atapp_endpoint &endpoint);
-    static bool &connecting(atapp_endpoint &endpoint) { return endpoint.connecting_; }
+    static bool is_closing(const atapp_endpoint &endpoint) noexcept { return (endpoint.flags_ & kClosing) != 0; }
+    static void refresh_discovery(atapp_endpoint &endpoint, const etcd_discovery_node::ptr_t &discovery) {
+      endpoint.apply_discovery(discovery, false);
+    }
+    static bool begin_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t now);
+    static void end_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t retry_at);
   };
 
   UTIL_DESIGN_PATTERN_NOCOPYABLE(atapp_endpoint)
@@ -94,6 +98,9 @@ class atapp_endpoint {
 
   LIBATAPP_MACRO_API size_t get_pending_message_count() const noexcept;
   LIBATAPP_MACRO_API size_t get_pending_message_size() const noexcept;
+  // Notify on the next enqueue even if the queue is already nonempty. An enqueue during connect
+  // is reported after binding, by the first wake. Also report an empty queue then if no enqueue occurred.
+  LIBATAPP_MACRO_API void request_pending_message_notification() noexcept;
 
   LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t get_gc_timepoint() const noexcept;
 
@@ -101,16 +108,23 @@ class atapp_endpoint {
 
  private:
   void reset();
+  void apply_discovery(const etcd_discovery_node::ptr_t &discovery, bool notified) noexcept;
+  void notify_pending_messages_changed();
   void cancel_pending_messages();
 
-  void trigger_on_receive_forward_response(app_id_t direct_source_id, atapp_connector_impl *connector, atapp_connection_handle *handle,
-                                           int32_t type, uint64_t sequence, int32_t error_code,
-                                           gsl::span<const unsigned char> data,
+  void trigger_on_receive_forward_response(atapp_connection_handle *handle, int32_t type, uint64_t sequence,
+                                           int32_t error_code, gsl::span<const unsigned char> data,
                                            const atapp::protocol::atapp_metadata *metadata);
 
  private:
-  bool closing_;
-  bool connecting_ = false;
+  enum flag_t : uint8_t {
+    kConnecting = 0x01,
+    kClosing = 0x02,
+    kNotifyOnNextSend = 0x04,
+    kNotifyAfterBind = 0x08,
+    kRetrying = 0x10,
+  };
+  uint8_t flags_ = 0;
   app *owner_;
   atfw::util::time::time_utility::raw_time_t nearest_waker_;
   atfw::util::time::time_utility::raw_time_t gc_timepoint_;
@@ -130,6 +144,7 @@ class atapp_endpoint {
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
   size_t pending_message_count_;
 #endif
+  atfw::util::time::time_utility::raw_time_t next_connect_timepoint_{};
 
   friend struct atapp_endpoint_bind_helper;
 };
