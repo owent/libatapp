@@ -49,6 +49,12 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_connector_bind_helper::bind(atapp_co
   connect.handles_.insert(&handle);
 }
 
+LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_connector_bind_helper::reset_for_retry(
+    atapp_connection_handle &handle) noexcept {
+  handle.flags_ = 0;
+  handle.private_data_u64_ = 0;
+}
+
 LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::unbind(atapp_connection_handle &handle,
                                                                          atapp_endpoint &endpoint) {
   if (endpoint.refer_connections_.erase(&handle) > 0) {

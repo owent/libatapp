@@ -76,7 +76,8 @@ static bool atapp_topology_equal(const atapp::protocol::atapp_topology_info &l,
   if (l.upstream_id() != r.upstream_id()) {
     return false;
   }
-  if (l.name() != r.name()) {
+  if (l.name() != r.name() || l.pid() != r.pid() || l.hostname() != r.hostname() || l.has_data() != r.has_data() ||
+      l.identity() != r.identity() || l.version() != r.version()) {
     return false;
   }
 
@@ -1175,12 +1176,14 @@ namespace {
 // TODO(yousongyang): 索引优化
 // _collect_old_nodes和_collect_old_topology_peers可以只采集对应的service_discovery_cluster_context的数据
 // 加一层按 service_discovery_cluster_context 的索引？避免某些接口全量扫描筛选
-static void _collect_old_nodes(service_discovery_module &mod, etcd_discovery_set::node_by_name_type &old_names,
+static void _collect_old_nodes(service_discovery_module &mod, int64_t revision,
+                               etcd_discovery_set::node_by_name_type &old_names,
                                etcd_discovery_set::node_by_id_type &old_ids) {
   old_ids.reserve(mod.get_global_discovery().get_sorted_nodes().size());
   old_names.reserve(mod.get_global_discovery().get_sorted_nodes().size());
   for (const auto &node : mod.get_global_discovery().get_sorted_nodes()) {
-    if (!node) {
+    // 其他 watcher 可能已经收到比本次快照更新的注册。
+    if (!node || (revision > 0 && node->get_version().modify_revision > revision)) {
       continue;
     }
     if (0 != node->get_discovery_info().id()) {
@@ -1324,7 +1327,7 @@ void service_discovery_module::discovery_watcher_callback_list_wrapper_t::operat
   etcd_discovery_set::node_by_name_type old_names;
   etcd_discovery_set::node_by_id_type old_ids;
   if (enable_snapshot) {
-    _collect_old_nodes(*mod, old_names, old_ids);
+    _collect_old_nodes(*mod, header.revision, old_names, old_ids);
 
     for (auto iter = mod->discovery_on_load_snapshot_callbacks_.begin();
          iter != mod->discovery_on_load_snapshot_callbacks_.end();) {
@@ -1530,6 +1533,25 @@ bool service_discovery_module::update_internal_watcher_event(node_info_t &node,
   etcd_discovery_node::ptr_t local_cache_by_name = global_discovery_.get_node_by_name(node.node_discovery.name());
   etcd_discovery_node::ptr_t new_inst;
 
+  // by_id 和 by_name 的通知可能交错。只比较同一 context 的 revision，兼容无版本数据。
+  auto stale = [&](const etcd_discovery_node::ptr_t &cached) {
+    return cached && cached->get_context_addr() == node.context_addr && version.modify_revision > 0 &&
+           version.modify_revision < cached->get_version().modify_revision;
+  };
+  if (node.action == node_action_t::kDelete && node.node_discovery.id() != 0 && !local_cache_by_id) {
+    // 同名新实例已替换旧注册，旧端点仍按原 ID 等待自己的 DELETE。
+    auto *ep = get_app()->get_endpoint(node.node_discovery.id());
+    if (ep != nullptr && ep->get_discovery() && ep->get_discovery()->get_context_addr() == node.context_addr &&
+        (node.node_discovery.name().empty() || ep->get_name() == node.node_discovery.name()) &&
+        !stale(ep->get_discovery())) {
+      get_app()->remove_endpoint(node.node_discovery.id());
+    }
+    return false;
+  }
+  if (stale(local_cache_by_id) || (local_cache_by_id != local_cache_by_name && stale(local_cache_by_name))) {
+    return false;
+  }
+
   bool has_event = false;
 
   if ATFW_UTIL_LIKELY_CONDITION (local_cache_by_id == local_cache_by_name) {
@@ -1582,77 +1604,37 @@ bool service_discovery_module::update_internal_watcher_event(node_info_t &node,
       has_event = true;
     }
   } else {
-    if (node_action_t::kDelete == node.action) {
-      // 有一个节点 context 匹配则都删除
-      // 都不匹配则无视
-      if ((local_cache_by_id && local_cache_by_id->get_context_addr() == node.context_addr) ||
-          (local_cache_by_name && local_cache_by_name->get_context_addr() == node.context_addr)) {
-        if (local_cache_by_id) {
-          if (local_cache_by_id->get_context_addr() != node.context_addr) {
-            // 只有相同 context 才进行处理
-            LIBATAPP_MACRO_ETCD_CLUSTER_LOG_WARNING(
-                cluster_context_->etcd_module_.get_etcd_cluster(),
-                "try to delete node with same id but different context. node id: {}, node name: {}, node "
-                "context: {}, local cache context: {}",
-                node.node_discovery.id(), node.node_discovery.name().c_str(),
-                reinterpret_cast<void *>(node.context_addr),                       // NOLINT(performance-no-int-to-ptr)
-                reinterpret_cast<void *>(local_cache_by_id->get_context_addr()));  // NOLINT(performance-no-int-to-ptr)
-          }
-          local_cache_by_id->update_version(version, true);
-          global_discovery_.remove_node(local_cache_by_id);
-          has_event = true;
-        }
-        if (local_cache_by_name) {
-          if (local_cache_by_name->get_context_addr() != node.context_addr) {
-            // 只有相同 context 才进行处理
-            LIBATAPP_MACRO_ETCD_CLUSTER_LOG_WARNING(
-                cluster_context_->etcd_module_.get_etcd_cluster(),
-                "try to delete node with same name but different context. node id: {}, node name: {}, node "
-                "context: {}, local cache context: {}",
-                node.node_discovery.id(), node.node_discovery.name().c_str(),
-                reinterpret_cast<void *>(node.context_addr),  // NOLINT(performance-no-int-to-ptr)
-                reinterpret_cast<void *>(                     // NOLINT(performance-no-int-to-ptr)
-                    local_cache_by_name->get_context_addr()));
-          }
-          local_cache_by_name->update_version(version, true);
-          global_discovery_.remove_node(local_cache_by_name);
-          has_event = true;
-        }
-      }
-    } else {
-      // 有一个匹配或都不存在则更新/添加
-      if ((!local_cache_by_id && 0 != node.node_discovery.id()) ||
-          (!local_cache_by_name && !node.node_discovery.name().empty())) {
-        has_event = true;
-      } else if (local_cache_by_id &&
-                 (false == protobuf_equal(local_cache_by_id->get_discovery_info(), node.node_discovery) &&
-                  local_cache_by_id->get_context_addr() == node.context_addr)) {
-        new_inst = local_cache_by_id;
-        has_event = true;
-      } else if (local_cache_by_name &&
-                 (false == protobuf_equal(local_cache_by_name->get_discovery_info(), node.node_discovery) &&
-                  local_cache_by_name->get_context_addr() == node.context_addr)) {
-        new_inst = local_cache_by_name;
-        has_event = true;
-      }
-
-      if (has_event) {
-        if (!new_inst) {
-          new_inst = atfw::util::memory::make_strong_rc<etcd_discovery_node>();
-        }
-        new_inst->copy_from(node.node_discovery, version, node.context_addr);
-
-        if (local_cache_by_id && local_cache_by_id != new_inst) {
-          local_cache_by_id->update_version(version, false);
-          global_discovery_.remove_node(local_cache_by_id);
-        }
-        if (local_cache_by_name && local_cache_by_name != new_inst) {
-          local_cache_by_name->update_version(version, false);
-          global_discovery_.remove_node(local_cache_by_name);
-        }
-        global_discovery_.add_node(new_inst);
-      }
+    // 不同 context 可能使用相同的 ID 或名称，先注册的节点仍归原 context 管理。
+    if ((local_cache_by_id && local_cache_by_id->get_context_addr() != node.context_addr) ||
+        (local_cache_by_name && local_cache_by_name->get_context_addr() != node.context_addr)) {
+      return false;
     }
+
+    const auto &cached = local_cache_by_id ? local_cache_by_id : local_cache_by_name;
+    if (node_action_t::kDelete == node.action) {
+      // 完整的 name-id 键已被替换。只有按单个键删除时才能只匹配一个索引。
+      if (node.node_discovery.id() != 0 && !node.node_discovery.name().empty()) {
+        return false;
+      }
+      cached->update_version(version, true);
+      global_discovery_.remove_node(cached);
+    } else {
+      if (protobuf_equal(cached->get_discovery_info(), node.node_discovery)) {
+        cached->update_version(version, true);
+        return false;
+      }
+      // 两个索引不一致时，原对象仍被旧索引和端点引用，不能原地改写 ID 或名称。
+      new_inst = atfw::util::memory::make_strong_rc<etcd_discovery_node>();
+      new_inst->copy_from(node.node_discovery, version, node.context_addr);
+      if (local_cache_by_id) {
+        global_discovery_.remove_node(local_cache_by_id);
+      }
+      if (local_cache_by_name) {
+        global_discovery_.remove_node(local_cache_by_name);
+      }
+      global_discovery_.add_node(new_inst);
+    }
+    has_event = true;
   }
 
   // remove endpoint if got DELETE event
@@ -1660,8 +1642,7 @@ bool service_discovery_module::update_internal_watcher_event(node_info_t &node,
     if (node_action_t::kDelete == node.action) {
       if (0 != node.node_discovery.id()) {
         get_app()->remove_endpoint(node.node_discovery.id());
-      }
-      if (!node.node_discovery.name().empty()) {
+      } else if (!node.node_discovery.name().empty()) {
         get_app()->remove_endpoint(node.node_discovery.name());
       }
     }
@@ -1714,7 +1695,12 @@ bool service_discovery_module::update_internal_watcher_event(topology_info_t &to
       return false;
     }
 
-    if (local_cache_iter->second.context_addr != topology_info.storage.context_addr) {
+    const auto &current = local_cache_iter->second;
+    if (current.context_addr != topology_info.storage.context_addr ||
+        (!topology_info.storage.info->name().empty() && current.info &&
+         current.info->name() != topology_info.storage.info->name()) ||
+        (topology_info.storage.version.modify_revision > 0 &&
+         topology_info.storage.version.modify_revision < current.version.modify_revision)) {
       return false;
     }
 
@@ -1735,6 +1721,10 @@ bool service_discovery_module::update_internal_watcher_event(topology_info_t &to
         return false;
       }
 
+      if (topology_info.storage.version.modify_revision > 0 &&
+          topology_info.storage.version.modify_revision < local_cache_iter->second.version.modify_revision) {
+        return false;
+      }
       bool changed = topology_update_version(local_cache_iter->second, topology_info.storage.version, true);
 
       // 未变化

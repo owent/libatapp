@@ -826,6 +826,7 @@ class app {
   etcd_discovery_set internal_empty_discovery_set_;
 
   // inner endpoints
+  friend class atapp_endpoint::internal_accessor;
   endpoint_index_by_id_t endpoint_index_by_id_;
   endpoint_index_by_name_t endpoint_index_by_name_;
   std::map<std::pair<atfw::util::time::time_utility::raw_time_t, atapp_endpoint *>, atapp_endpoint::weak_ptr_t>

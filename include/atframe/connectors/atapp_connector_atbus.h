@@ -111,7 +111,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   void set_handle_lost_topology(const atbus_connection_handle_ptr_t &handle);
   void set_handle_waiting_discovery(const atbus_connection_handle_ptr_t &handle);
   void resume_handle_discovery(const etcd_discovery_node &discovery);
-  void set_handle_ready(const atbus_connection_handle_ptr_t &handle);
+  void set_handle_ready(const atbus_connection_handle_ptr_t &handle, bool refresh_downstream = false);
   void set_handle_unready(const atbus_connection_handle_ptr_t &handle, bool proxy_disconnected = false);
   bool refresh_proxy_route(const atbus_connection_handle_ptr_t &handle, bool upstream_changed);
 

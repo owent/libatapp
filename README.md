@@ -190,13 +190,14 @@ int main(int argc, char *argv[]) {
 `atapp_endpoint::update_discovery()` 通知端点，下一次发送就可以立即使用新地址。
 同名服务换用新的非零 ID 时，原有待发消息仍按旧 ID 投递或超时。旧端点重连后，按名称发送的消息仍发往新实例。
 相同 ID 更名后，旧名称不再指向该端点。使用更名前的快照发送时，端点按该 ID 当前注册的名称和地址建连。
+同一服务发现上下文中，较旧的 etcd 修订不会覆盖新注册的地址。旧键的 DELETE 和快照清理只删除匹配的实例。
 
 当重试次数达到配置的正数上限 `bus.reconnect_max_try_times` 时，`libatapp` 停止本轮主动重连，
 只保留本端和下游待发消息需要的句柄和代理关系。如果 `libatbus` 恢复连接，端点会按入队顺序补发尚未超时的消息。
 如果此时仍未连接，新消息成功入队会触发新一轮重连。退避期间连续发送不会重置重试次数。
 已使用代理的目标可以切换到总线当前可用的新代理，原本直连的目标仍按直连策略重试。
-共享代理恢复时，只唤醒路由可用的分支。跨级代理断开时，即使只有中间节点收到拓扑更新，
-端点也会重新检查经该节点转发的路由。
+代理恢复时，只唤醒总线路由可用的分支。物理连接事件不会替代 etcd 的拓扑 PUT 或 DELETE。
+跨级代理断开或发送失败后首条消息入队时，即使只有中间节点收到拓扑更新，端点也会重新检查转发路由。
 
 消息达到 `timer.message_timeout` 后，发送方会收到 `EN_ATBUS_ERR_NODE_TIMEOUT`。
 移除端点时，剩余消息会收到 `EN_ATBUS_ERR_CLOSING`。停止重连期间，队列清空后会释放不再使用的句柄，
@@ -205,7 +206,13 @@ int main(int argc, char *argv[]) {
 没有句柄和待发消息的端点按 `timer.endpoint_gc_timeout` 回收。
 可用 `bus.send_buffer_number` 和 `bus.send_buffer_size` 分别限制每个端点的待发消息数和数据字节数，零表示该项不限。
 
-如果连接器在 `on_start_connect` 中移除端点，本次发送返回 `EN_ATBUS_ERR_CLOSING`，不再尝试其他地址。
+同一轮建连的各个地址和连接器共用一个句柄。连接器接管句柄后返回错误或提前关闭时，应在
+`on_close_connection` 中清理本次连接的资源并释放句柄。若仍持有句柄，本轮停止尝试。
+如果连接器在 `on_start_connect` 或 `on_close_connection` 中移除端点，本次发送返回
+`EN_ATBUS_ERR_CLOSING`，不再尝试其他地址。
+
+复用句柄前，框架只清空状态标志和私有数据。`on_destroy` 仅在句柄析构时执行。
+如果回调依赖本次连接的资源，连接器应在清理时调用 `reset_on_destroy()` 注销回调。
 
 自定义连接器可以重写 `atapp_connector_impl::on_pending_messages_changed(atapp_endpoint &)`。
 首条消息入队或补发、超时处理使队列清空时，端点为每个已绑定的连接器实例调用一次该回调。

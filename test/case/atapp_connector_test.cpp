@@ -170,7 +170,249 @@ struct pending_test_apps {
     return connector != nullptr;
   }
 };
+
+// Feed decoded watch responses through the same merge and snapshot code as etcd.
+static void watch_event(const atapp::etcd_watcher::watch_event_fn_t &watch, const std::string &key,
+                        const std::string &value, int64_t revision, bool snapshot = false) {
+  atapp::etcd_response_header header{};
+  header.revision = revision;
+  atapp::etcd_watcher::response_t body{};
+  body.snapshot = snapshot;
+  body.events.resize(1);
+  auto &event = body.events.front();
+  event.evt_type = value.empty() ? atapp::etcd_watch_event::kDelete : atapp::etcd_watch_event::kPut;
+  event.kv.key = key;
+  event.kv.value = value;
+  event.kv.mod_revision = revision;
+  if (!value.empty()) {
+    event.kv.create_revision = revision;
+    event.kv.version = 1;
+  }
+  watch(header, body);
+}
+
+static void check_watch_replacement(bool snapshot) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto module = app.get_service_discovery_module();
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto watch = module->create_discovery_watcher_callback_list_wrapper(context);
+  int deletes = 0;
+  auto callback = module->add_on_node_discovery_event(
+      [&](atapp::etcd_discovery_action_t action, const atapp::etcd_discovery_node::ptr_t &) {
+        if (action == atapp::etcd_discovery_action_t::kDelete) ++deletes;
+      });
+  auto cleanup = gsl::finally([&]() { module->remove_on_node_event(callback); });
+  watch_event(*watch, "/by_id/worker-2", R"({"id":2,"name":"worker","listen":["ready://localhost:2"]})", 1);
+  auto old = app.mutable_endpoint(app.get_discovery_node_by_id(2));
+  CASE_EXPECT_TRUE(old && old->get_ready_connection_handle() != nullptr);
+  atapp::atapp_endpoint::weak_ptr_t observer = old;
+  old.reset();
+  watch_event(*watch, "/by_id/worker-3", R"({"id":3,"name":"worker","listen":["ready://localhost:1"]})", 2, snapshot);
+  if (!snapshot) {
+    CASE_EXPECT_FALSE(observer.expired());
+    watch_event(*watch, "/by_id/worker-2", "", 3);
+  }
+  CASE_EXPECT_TRUE(observer.expired());
+  CASE_EXPECT_TRUE(app.get_endpoint(2) == nullptr);
+  CASE_EXPECT_TRUE(fixture.connector->connection && fixture.connector->connection->is_closing());
+  auto current = app.get_discovery_node_by_id(3);
+  CASE_EXPECT_TRUE(current != nullptr);
+  CASE_EXPECT_TRUE(current == app.get_discovery_node_by_name("worker"));
+  CASE_EXPECT_EQ(0, deletes);
+  const unsigned char data[] = "test";
+  CASE_EXPECT_EQ(0,
+                 app.send_message(std::string("worker"), 101, gsl::span<const unsigned char>{data, sizeof(data) - 1}));
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({101}));
+  watch_event(*watch, "/by_id/worker-3", "", 4);
+  CASE_EXPECT_EQ(1, deletes);
+  CASE_EXPECT_TRUE(!app.get_discovery_node_by_id(3) && !app.get_endpoint("worker"));
+}
 }  // namespace
+
+CASE_TEST(atapp_connector, late_delete_preserves_replacement) { check_watch_replacement(false); }
+
+CASE_TEST(atapp_connector, snapshot_preserves_replacement) { check_watch_replacement(true); }
+
+CASE_TEST(atapp_connector, older_snapshot_preserves_newer_registration) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto module = app.get_service_discovery_module();
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto by_id = module->create_discovery_watcher_callback_list_wrapper(context);
+  auto by_name = module->create_discovery_watcher_callback_list_wrapper(context);
+  watch_event(*by_name, "/by_name/worker-2", R"({"id":2,"name":"worker","listen":["ready://localhost:1"]})", 30, true);
+  auto ep = app.mutable_endpoint(app.get_discovery_node_by_id(2));
+  CASE_EXPECT_TRUE(ep && ep->get_ready_connection_handle() != nullptr);
+  if (!ep) return;
+  atapp::etcd_response_header header{};
+  atapp::etcd_watcher::response_t empty{};
+  empty.snapshot = true;
+  header.revision = 29;
+  (*by_id)(header, empty);
+  CASE_EXPECT_TRUE(app.get_discovery_node_by_id(2) == ep->get_discovery());
+  CASE_EXPECT_EQ(ep.get(), app.get_endpoint(2));
+  CASE_EXPECT_TRUE(ep->get_ready_connection_handle() != nullptr);
+  header.revision = 31;
+  (*by_id)(header, empty);
+  CASE_EXPECT_TRUE(!app.get_discovery_node_by_id(2) && !app.get_endpoint(2));
+  CASE_EXPECT_FALSE(ep->has_connection_handle());
+}
+
+CASE_TEST(atapp_connector, old_key_delete_preserves_renamed_peer) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto module = app.get_service_discovery_module();
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto watch = module->create_discovery_watcher_callback_list_wrapper(context);
+  auto topology = module->create_topology_watcher_callback_list_wrapper(context);
+  for (auto *event : {watch.get(), topology.get()}) {
+    watch_event(*event, "/old-4", R"({"id":4,"name":"old"})", 1);
+    watch_event(*event, "/new-4", R"({"id":4,"name":"new"})", 2);
+    watch_event(*event, "/old-4", "", 3);
+  }
+  CASE_EXPECT_TRUE(app.get_discovery_node_by_name("new") != nullptr);
+  CASE_EXPECT_TRUE(module->get_topology_info_set().count(4) == 1);
+  CASE_EXPECT_TRUE(app.get_bus_node()->get_topology_registry()->get_peer(4) != nullptr);
+  watch_event(*watch, "/new-4", "", 4);
+  watch_event(*topology, "/new-4", "", 4);
+  CASE_EXPECT_TRUE(app.get_discovery_node_by_id(4) == nullptr);
+  CASE_EXPECT_TRUE(module->get_topology_info_set().count(4) == 0);
+}
+
+CASE_TEST(atapp_connector, delete_does_not_close_reentrant_replacement) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto module = app.get_service_discovery_module();
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto watch = module->create_discovery_watcher_callback_list_wrapper(context);
+  watch_event(*watch, "/by_id/worker-2", R"({"id":2,"name":"worker","listen":["fail://localhost:1"]})", 1);
+  const unsigned char data[] = "test";
+  CASE_EXPECT_EQ(0,
+                 app.send_message(std::string("worker"), 101, gsl::span<const unsigned char>{data, sizeof(data) - 1}));
+  auto info = fixture.info;
+  info.set_name("worker");
+  auto replacement = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  replacement->copy_from(info, atapp::etcd_data_version{}, 0);
+  atapp::atapp_endpoint::ptr_t created;
+  auto restore = gsl::finally([&]() { app.set_evt_on_forward_response(nullptr); });
+  app.set_evt_on_forward_response(
+      [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &, int32_t err) {
+        CASE_EXPECT_EQ(2u, sender.id);
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, err);
+        created = app.mutable_endpoint(replacement);
+        return 0;
+      });
+  watch_event(*watch, "/by_id/worker-2", "", 2);
+  CASE_EXPECT_TRUE(created != nullptr);
+  CASE_EXPECT_EQ(created.get(), app.get_endpoint("worker"));
+  CASE_EXPECT_EQ(created.get(), app.get_endpoint(info.id()));
+}
+
+CASE_TEST(atapp_connector, replacement_keeps_previous_identity_immutable) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto watch = app.get_service_discovery_module()->create_discovery_watcher_callback_list_wrapper(context);
+  watch_event(*watch, "/by_id/first-2", R"({"id":2,"name":"first"})", 1);
+  watch_event(*watch, "/by_id/second-3", R"({"id":3,"name":"second"})", 2);
+  auto saved = app.get_discovery_node_by_id(2);
+  auto first = app.mutable_endpoint(saved);
+  auto second = app.mutable_endpoint(app.get_discovery_node_by_id(3));
+  CASE_EXPECT_TRUE(first && second);
+  if (!first || !second) return;
+  watch_event(*watch, "/by_id/second-2", R"({"id":2,"name":"second"})", 3);
+  CASE_EXPECT_EQ("first", saved->get_discovery_info().name());
+  CASE_EXPECT_TRUE(!app.get_discovery_node_by_name("first"));
+  CASE_EXPECT_TRUE(!app.get_endpoint("first"));
+  CASE_EXPECT_EQ(first.get(), app.get_endpoint("second"));
+  CASE_EXPECT_EQ(second.get(), app.get_endpoint(3));
+  app.remove_endpoint(2);
+  atapp::atapp_endpoint::weak_ptr_t observer = first;
+  first.reset();
+  CASE_EXPECT_TRUE(observer.expired());
+}
+
+CASE_TEST(atapp_connector, old_revision_does_not_overwrite_new_instance) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto module = app.get_service_discovery_module();
+  auto watch = module->create_discovery_watcher_callback_list_wrapper(context);
+  auto topology = module->create_topology_watcher_callback_list_wrapper(context);
+  auto current = R"({"id":2,"name":"worker","pid":21,"hostname":"active"})";
+  watch_event(*watch, "/by_id/worker-2", current, 4);
+  watch_event(*watch, "/by_name/worker-2", R"({"id":2,"name":"worker","pid":12})", 2);
+  auto node = app.get_discovery_node_by_id(2);
+  CASE_EXPECT_TRUE(node && node->get_discovery_info().pid() == 21);
+  watch_event(*watch, "/by_name/worker-2", "", 3);
+  CASE_EXPECT_TRUE(app.get_discovery_node_by_id(2) == node);
+  watch_event(*topology, "/topology/worker-2", R"({"id":2,"name":"worker","pid":12})", 2);
+  watch_event(*topology, "/topology/worker-2", current, 4);
+  const auto &peers = module->get_topology_info_set();
+  auto peer = peers.find(2);
+  CASE_EXPECT_TRUE(peer != peers.end() && peer->second.info->pid() == 21 && peer->second.info->hostname() == "active");
+  watch_event(*topology, "/topology/worker-2", "", 3);
+  CASE_EXPECT_TRUE(peers.count(2) == 1);
+  watch_event(*topology, "/topology/worker-2",
+              R"({"id":2,"name":"worker","pid":21,"hostname":"active","identity":"next","version":"v2"})", 5);
+  peer = peers.find(2);
+  CASE_EXPECT_TRUE(peer != peers.end() && peer->second.info->identity() == "next" &&
+                   peer->second.info->version() == "v2");
+}
+
+static void check_recreated_address(bool change_context) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto module = app.get_service_discovery_module();
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto watch = module->create_discovery_watcher_callback_list_wrapper(context);
+  watch_event(*watch, "/by_id/worker-2", R"({"id":2,"name":"worker","listen":["fail://localhost:1"]})", 1);
+  auto saved = app.get_discovery_node_by_id(2);
+  watch_event(*watch, "/by_id/worker-2", "", 2);
+  if (change_context) {
+    context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+    watch = module->create_discovery_watcher_callback_list_wrapper(context);
+  }
+  watch_event(*watch, "/by_id/worker-2", R"({"id":2,"name":"worker","listen":["ready://localhost:2"]})",
+              change_context ? 1 : 3);
+  auto current = app.get_discovery_node_by_id(2);
+  CASE_EXPECT_TRUE(saved && current && current != saved);
+  const unsigned char data[] = "fresh";
+  for (int32_t type : {101, 102}) {
+    CASE_EXPECT_EQ(0, app.send_message(saved, type, gsl::span<const unsigned char>{data, sizeof(data) - 1}));
+    auto *ep = app.get_endpoint(2);
+    CASE_EXPECT_TRUE(ep && ep->get_discovery() == current);
+  }
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({101, 102}));
+}
+
+CASE_TEST(atapp_connector, retained_snapshot_uses_recreated_address) { check_recreated_address(false); }
+
+CASE_TEST(atapp_connector, retained_snapshot_after_context_change_uses_registered_address) {
+  check_recreated_address(true);
+}
 
 CASE_TEST(atapp_connector, retry_without_handle_does_not_redial_during_bind) { check_retry_during_bind(false); }
 
@@ -213,6 +455,68 @@ CASE_TEST(atapp_connector, subscribed_nested_enqueue_without_outer_send) {
   CASE_EXPECT_TRUE(fixture.connector->queue_sizes == std::vector<size_t>({1, 0}));
   CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({110}));
   CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+}
+
+CASE_TEST(atapp_connector, nested_tick_during_manual_retry_preserves_timeout_and_gc) {
+  struct reentrant_connector : pending_test_connector {
+    using pending_test_connector::pending_test_connector;
+
+    void on_pending_messages_changed(atapp::atapp_endpoint &endpoint) override {
+      if (endpoint.get_pending_message_count() != 0) return;
+      connection->set_unready();
+      const unsigned char data[] = "nested";
+      CASE_EXPECT_EQ(
+          0, get_owner()->send_message(endpoint.get_id(), 202, gsl::span<const unsigned char>{data, sizeof(data) - 1}));
+      connection->close();
+      // Consume the scheduled wake while the outer retry is still notifying the connector.
+      atapp::app::set_sys_now(get_owner()->get_next_tick_time());
+      get_owner()->tick();
+    }
+  };
+
+  pending_test_apps fixture;
+  const bool initialized = fixture.init<reentrant_connector>("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto &connector = *fixture.connector;
+  auto ep = app.mutable_endpoint(fixture.discovery);
+  CASE_EXPECT_TRUE(ep && connector.connection);
+  if (!ep || !connector.connection) return;
+  int timeouts = 0;
+  auto restore = gsl::finally([&]() {
+    app.set_evt_on_forward_response(nullptr);
+    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  });
+  app.set_evt_on_forward_response(
+      [&](atapp::app &, const atapp::app::message_sender_t &, const atapp::app::message_t &msg, int32_t err) {
+        CASE_EXPECT_EQ(202, msg.type);
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_NODE_TIMEOUT, err);
+        ++timeouts;
+        return 0;
+      });
+
+  connector.connection->set_unready();
+  const unsigned char data[] = "first";
+  CASE_EXPECT_EQ(0, app.send_message(ep->get_id(), 201, gsl::span<const unsigned char>{data, sizeof(data) - 1}));
+  connector.connection->set_ready();
+  CASE_EXPECT_EQ(1, ep->retry_pending_messages(app.get_last_tick_time()));
+  CASE_EXPECT_TRUE(connector.sent == std::vector<int32_t>({201}));
+  CASE_EXPECT_FALSE(ep->has_connection_handle());
+  CASE_EXPECT_EQ(1u, ep->get_pending_message_count());
+  CASE_EXPECT_EQ(0, timeouts);
+  if (ep->get_pending_message_count() != 1) return;
+
+  atapp::app::set_sys_now(ep->get_next_pending_message_timeout());
+  app.tick();
+  CASE_EXPECT_EQ(1, timeouts);
+  CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
+  atapp::app::set_sys_now(ep->get_gc_timepoint());
+  atapp::atapp_endpoint::weak_ptr_t observer = ep;
+  ep.reset();
+  app.tick();
+  CASE_EXPECT_TRUE(observer.expired());
+  CASE_EXPECT_EQ(1, timeouts);
 }
 #endif
 
@@ -449,33 +753,212 @@ CASE_TEST(atapp_connector, stale_discovery_after_gc_preserves_replacement_name) 
 }
 #endif
 
+CASE_TEST(atapp_connector, rejected_connect_releases_handle_before_fallback) {
+  struct fallback_connector : pending_test_connector {
+    using pending_test_connector::pending_test_connector;
+    atapp::atapp_connection_handle::ptr_t rejected;
+    int closed = 0;
+    bool close_during_connect = false;
+
+    int32_t on_start_connect(const atapp::etcd_discovery_node &, atapp::atapp_endpoint &,
+                             const atbus::channel::channel_address_t &,
+                             const atapp::atapp_connection_handle::ptr_t &handle) override {
+      if (++attempts == 1) {
+        rejected = handle;
+        handle->set_on_destroy([](atapp::atapp_connection_handle &) {});
+        if (close_during_connect) handle->close();
+        return close_during_connect ? 0 : -1;
+      }
+      CASE_EXPECT_TRUE(!rejected && !handle->is_closing() && !handle->is_ready());
+      CASE_EXPECT_TRUE(handle->get_on_destroy() == nullptr);
+      connection = handle;
+      connection->set_ready();
+      return 0;
+    }
+
+    int32_t on_close_connection(atapp::atapp_connection_handle &handle) override {
+      if (rejected.get() == &handle) {
+        ++closed;
+        CASE_EXPECT_TRUE(handle.get_on_destroy() != nullptr);
+        handle.reset_on_destroy();
+        rejected.reset();
+      }
+      return 0;
+    }
+  };
+
+  for (bool close : {false, true}) {
+    pending_test_apps fixture;
+    const bool initialized = fixture.init<fallback_connector>("ready://localhost:1");
+    CASE_EXPECT_TRUE(initialized);
+    if (!initialized) return;
+    auto &connector = static_cast<fallback_connector &>(*fixture.connector);
+    connector.close_during_connect = close;
+    fixture.info.add_listen("ready://localhost:2");
+    fixture.discovery->copy_from(fixture.info, atapp::etcd_data_version{}, 0);
+    auto ep = fixture.app.mutable_endpoint(fixture.discovery);
+    CASE_EXPECT_TRUE(ep && ep->get_ready_connection_handle() != nullptr);
+    CASE_EXPECT_EQ(2, connector.attempts);
+    CASE_EXPECT_EQ(1, connector.closed);
+    CASE_EXPECT_TRUE(!connector.rejected);
+    fixture.app.remove_endpoint(fixture.info.id());
+  }
+}
+
+CASE_TEST(atapp_connector, protocol_fallback_reuses_released_handle) {
+  enum class handoff { declined, released, still_owned };
+  struct rejecting_connector : atapp::atapp_connector_impl {
+    rejecting_connector(atapp::app &owner, handoff mode) : atapp_connector_impl(owner), mode_(mode) {
+      register_protocol("reject");
+    }
+
+    uint32_t get_address_type(const atbus::channel::channel_address_t &) const noexcept override {
+      return static_cast<uint32_t>(address_type_t::kDuplex);
+    }
+
+    int32_t on_start_connect(const atapp::etcd_discovery_node &, atapp::atapp_endpoint &,
+                             const atbus::channel::channel_address_t &,
+                             const atapp::atapp_connection_handle::ptr_t &handle) override {
+      observed = handle;
+      if (mode_ != handoff::declined) connection = handle;
+      handle->set_private_data_u64(42);
+      handle->set_ready();
+      handle->set_on_destroy([this](atapp::atapp_connection_handle &) {
+        CASE_EXPECT_TRUE(observed.expired());
+        ++destroyed;
+      });
+      return -1;
+    }
+
+    int32_t on_close_connection(atapp::atapp_connection_handle &handle) override {
+      CASE_EXPECT_TRUE(handle.is_closing() && connection.get() == &handle);
+      CASE_EXPECT_EQ(42u, handle.get_private_data_u64());
+      ++closed;
+      if (mode_ == handoff::released) connection.reset();
+      return 0;
+    }
+
+    atapp::atapp_connection_handle::weak_ptr_t observed;
+    atapp::atapp_connection_handle::ptr_t connection;
+    handoff mode_;
+    int closed = 0;
+    int destroyed = 0;
+  };
+
+  for (auto mode : {handoff::declined, handoff::released, handoff::still_owned}) {
+    pending_test_apps fixture;
+    const bool initialized = fixture.init("reject://localhost:1");
+    CASE_EXPECT_TRUE(initialized);
+    if (!initialized) return;
+    auto rejected = fixture.app.add_connector<rejecting_connector>(mode);
+    fixture.info.add_listen("ready://localhost:2");
+    fixture.discovery->copy_from(fixture.info, atapp::etcd_data_version{}, 0);
+    auto ep = fixture.app.mutable_endpoint(fixture.discovery);
+    auto &accepted = fixture.connector->connection;
+    CASE_EXPECT_EQ(mode == handoff::declined ? 0 : 1, rejected->closed);
+    CASE_EXPECT_EQ(0, rejected->destroyed);
+    if (mode == handoff::still_owned) {
+      CASE_EXPECT_TRUE(ep && !ep->has_connection_handle());
+      CASE_EXPECT_EQ(0, fixture.connector->attempts);
+      rejected->connection.reset();
+      CASE_EXPECT_EQ(1, rejected->destroyed);
+      continue;
+    }
+    CASE_EXPECT_TRUE(ep && accepted && ep->get_ready_connection_handle() == accepted.get());
+    if (!ep || !accepted) return;
+    CASE_EXPECT_TRUE(rejected->observed.lock() == accepted);
+    CASE_EXPECT_EQ(0u, accepted->get_private_data_u64());
+    CASE_EXPECT_TRUE(accepted->get_on_destroy() && accepted->get_connector() == fixture.connector.get());
+    fixture.app.remove_endpoint(ep);
+    CASE_EXPECT_EQ(0, rejected->destroyed);
+    accepted.reset();
+    CASE_EXPECT_EQ(1, rejected->destroyed);
+    CASE_EXPECT_TRUE(rejected->observed.expired());
+  }
+}
+
+CASE_TEST(atapp_connector, remove_by_pointer_keeps_endpoint_alive_during_cancel) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto ep = app.mutable_endpoint(fixture.discovery);
+  atapp::atapp_endpoint::weak_ptr_t observer = ep;
+  const unsigned char payload[] = "pending";
+  CASE_EXPECT_EQ(
+      0, app.send_message(fixture.info.id(), 101, gsl::span<const unsigned char>{payload, sizeof(payload) - 1}));
+  int callbacks = 0;
+  auto restore = gsl::finally([&]() { app.set_evt_on_forward_response(nullptr); });
+  app.set_evt_on_forward_response(
+      [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &, int32_t err) {
+        CASE_EXPECT_EQ(ep.get(), sender.remote);
+        CASE_EXPECT_EQ(EN_ATBUS_ERR_CLOSING, err);
+        CASE_EXPECT_GT(ep.use_count(), 1);
+        if (ep.use_count() > 1) ep.reset();
+        CASE_EXPECT_FALSE(observer.expired());
+        ++callbacks;
+        return 0;
+      });
+  app.remove_endpoint(ep);
+  CASE_EXPECT_EQ(1, callbacks);
+  CASE_EXPECT_TRUE(observer.expired());
+}
+
+CASE_TEST(atapp_connector, conflicting_context_cannot_replace_registered_id_or_name) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto module = app.get_service_discovery_module();
+  auto first = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto second = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto watch = module->create_discovery_watcher_callback_list_wrapper(first);
+  auto other = module->create_discovery_watcher_callback_list_wrapper(second);
+  watch_event(*watch, "/by_id/worker-2", R"({"id":2,"name":"worker"})", 1);
+  auto original = app.get_discovery_node_by_id(2);
+  watch_event(*other, "/by_id/worker-3", R"({"id":3,"name":"worker"})", 4);
+  watch_event(*other, "/by_id/backup-2", R"({"id":2,"name":"backup"})", 5);
+  CASE_EXPECT_TRUE(original && app.get_discovery_node_by_id(2) == original);
+  CASE_EXPECT_TRUE(app.get_discovery_node_by_name("worker") == original);
+  CASE_EXPECT_TRUE(!app.get_discovery_node_by_id(3));
+  CASE_EXPECT_TRUE(!app.get_discovery_node_by_name("backup"));
+}
+
 CASE_TEST(atapp_connector, remove_endpoint_during_start_connect) {
   struct removing_connector : pending_test_connector {
-    using pending_test_connector::pending_test_connector;
+    explicit removing_connector(atapp::app &owner) : pending_test_connector(owner) { register_protocol("close"); }
 
     int32_t on_start_connect(const atapp::etcd_discovery_node &discovery, atapp::atapp_endpoint &endpoint,
                              const atbus::channel::channel_address_t &addr,
                              const atapp::atapp_connection_handle::ptr_t &handle) override {
       const auto result = pending_test_connector::on_start_connect(discovery, endpoint, addr, handle);
-      get_owner()->remove_endpoint(endpoint.get_id());
+      if (addr.scheme == "close") {
+        connection = handle;
+        handle->set_private_data_u64(endpoint.get_id());
+      } else {
+        get_owner()->remove_endpoint(endpoint.get_id());
+      }
       return result;
     }
 
     int32_t on_close_connection(atapp::atapp_connection_handle &handle) override {
       CASE_EXPECT_TRUE(handle.is_closing());
       CASE_EXPECT_TRUE(handle.get_endpoint() == nullptr);
+      if (handle.get_private_data_u64() != 0) get_owner()->remove_endpoint(handle.get_private_data_u64());
       connection.reset();
       return 0;
     }
   };
 
-  for (bool ready : {true, false}) {
+  for (const char *address : {"ready://localhost:1", "fail://localhost:1", "close://localhost:1"}) {
     pending_test_apps fixture;
-    const bool initialized = fixture.init<removing_connector>(ready ? "ready://localhost:1" : "fail://localhost:1");
+    const bool initialized = fixture.init<removing_connector>(address);
     CASE_EXPECT_TRUE(initialized);
     if (!initialized) return;
     auto &app = fixture.app;
-    fixture.info.add_listen(ready ? "ready://localhost:2" : "fail://localhost:2");
+    fixture.info.add_listen("ready://localhost:2");
     fixture.discovery->copy_from(fixture.info, atapp::etcd_discovery_node::node_version(), 0);
     int responses = 0;
     auto restore = gsl::finally([&]() { app.set_evt_on_forward_response(nullptr); });

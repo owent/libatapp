@@ -44,6 +44,7 @@ struct atapp_connector_bind_helper {
   static LIBATAPP_MACRO_API_SYMBOL_HIDDEN void unbind(atapp_connection_handle &handle, atapp_connector_impl &connect);
   // This API is used by inner system and will not be exported, do not call it directly
   static LIBATAPP_MACRO_API_SYMBOL_HIDDEN void bind(atapp_connection_handle &handle, atapp_connector_impl &connect);
+  static LIBATAPP_MACRO_API_SYMBOL_HIDDEN void reset_for_retry(atapp_connection_handle &handle) noexcept;
 };
 
 class atapp_connection_handle {
@@ -160,9 +161,10 @@ class LIBATAPP_MACRO_API_SYMBOL_VISIBLE atapp_connector_impl {
   LIBATAPP_MACRO_API virtual int32_t on_start_listen(const atbus::channel::channel_address_t &addr);
 
   /**
-   * @brief callback for listen
-   * @note need to store handle somewhere can call handle->set_ready() when the connection finished
-   * @note just return non-zero when something wrong happend and this connection will not be used
+   * @brief Try one address with the handle shared by this round of connection attempts.
+   * @note Retain the handle on success and call set_ready() when the connection is ready.
+   * @note If the attempt fails after retaining the handle, clean up and release it in on_close_connection().
+   *       Retries reset only flags and private data. The on_destroy callback runs only at handle destruction.
    * @return 0 or error code
    */
   LIBATAPP_MACRO_API virtual int32_t on_start_connect(const etcd_discovery_node &discovery, atapp_endpoint &endpoint,

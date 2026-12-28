@@ -19,7 +19,14 @@
 
 LIBATAPP_MACRO_NAMESPACE_BEGIN
 
-void atapp_endpoint::internal_accessor::close(atapp_endpoint &endpoint) { endpoint.reset(); }
+void atapp_endpoint::internal_accessor::close(atapp_endpoint &endpoint) {
+  // 显式移除时立即释放唤醒记录，避免弱引用一直占用队列直到原消息超时。
+  if (endpoint.nearest_waker_ != decltype(endpoint.nearest_waker_){} && !endpoint.owner_->is_closing()) {
+    endpoint.owner_->endpoint_waker_.erase(std::make_pair(endpoint.nearest_waker_, &endpoint));
+    endpoint.nearest_waker_ = {};
+  }
+  endpoint.reset();
+}
 
 bool atapp_endpoint::internal_accessor::begin_connect(atapp_endpoint &endpoint,
                                                       atfw::util::time::time_utility::raw_time_t now) {
@@ -452,7 +459,10 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
     pending_message_count_ = 0;
 #endif
     notify_pending_messages_changed();
-  } else if (nullptr != owner_) {
+  }
+
+  // 空队列通知可能重新入队，并在重入 tick 时消耗已有的唤醒记录。
+  if (!pending_message_.empty() && nullptr != owner_) {
     auto wake_timepoint = pending_message_.front().expired_timepoint;
     if (max_count <= 0 && nullptr != get_ready_connection_handle()) {
       auto next_tick_time = owner_->get_next_tick_time();

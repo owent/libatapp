@@ -118,6 +118,11 @@ struct ATFW_UTIL_SYMBOL_LOCAL atapp_connector_atbus::atbus_connection_handle_dat
 #if !defined(NDEBUG)
   int32_t last_update_timer_error = 0;
 #endif
+
+  bool can_refresh_indirect_proxy() const noexcept {
+    return proxy_bus_id != 0 && topology_upstream_bus_id != 0 && proxy_bus_id != topology_upstream_bus_id &&
+           !check_flag(flags, atbus_connection_handle_flags_t::kLostTopology);
+  }
 };
 
 LIBATAPP_MACRO_API atapp_connector_atbus::atapp_connector_atbus(app &owner)
@@ -409,7 +414,7 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::update_topology_peer(atbus::bus_i
     remove_timer(handle);
   }
 
-  // 直属上游未变时，代理所在的祖先链仍可能变化。直连保持原有重连策略。
+  // 直属上游未变时，代理所在的上游链仍可能变化。直连保持原有重连策略。
   if (handle->topology_upstream_bus_id == target_upstream_id && handle->proxy_bus_id == 0) {
     // 如果在等待服务发现信息，且之前因为缺失拓扑数据而放弃了，那么要立即发起重连
     FWLOGDEBUG("atbus node {:#x} on update topology for {:#x} (upstream: {:#x}) and try to reconnect",
@@ -432,11 +437,17 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::update_topology_peer(atbus::bus_i
 bool atapp_connector_atbus::refresh_proxy_route(const atbus_connection_handle_ptr_t &handle, bool upstream_changed) {
   const auto target_bus_id = handle->current_bus_id;
   const auto target_upstream_id = handle->topology_upstream_bus_id;
+  auto upstream_iter = target_upstream_id == 0 ||
+                               // 这里是个trick，handle->proxy_bus_id ==
+                               // target_upstream_id避免掉不必要的handles_.find，下面会keep_proxy然后快速结束
+                               handle->proxy_bus_id == target_upstream_id
+                           ? handles_.end()
+                           : handles_.find(target_upstream_id);
   if (handle->proxy_bus_id != 0) {
     const auto &node = get_owner()->get_bus_node();
     bool keep_proxy = handle->proxy_bus_id == target_upstream_id || (target_upstream_id == 0 && !upstream_changed);
-    // 只有代理跨过直属上游时，才需要检查它是否仍在祖先链上。
-    if (!keep_proxy && target_upstream_id != 0 && node) {
+    // 已有直属上游时保留这一层，才能在它迁移时一起更新。否则可继续复用上游代理。
+    if (!keep_proxy && upstream_iter == handles_.end() && target_upstream_id != 0 && node) {
       for (auto peer = node->get_topology_registry()->get_peer(target_upstream_id); peer; peer = peer->get_upstream()) {
         if (peer->get_bus_id() == handle->proxy_bus_id) {
           keep_proxy = true;
@@ -461,30 +472,29 @@ bool atapp_connector_atbus::refresh_proxy_route(const atbus_connection_handle_pt
 
   // 快速绑定先检查新路径，乱序的拓扑更新不能破坏原来的代理链。
   const bool direct = check_atbus_endpoint_available(get_owner()->get_bus_node(), target_bus_id);
-  if (!direct && target_upstream_id != 0) {
-    handle_map_t::iterator upstream_iter = handles_.find(target_upstream_id);
-    if (upstream_iter != handles_.end() && upstream_iter->second) {
-      auto upstream = upstream_iter->second;
-      if (!bind_connection_handle_proxy(handle, *upstream)) {
-        return false;
-      }
-
-      // 只验证了当前目标的下一跳，不能通过共享代理唤醒其他分支。
-      if (check_flag(upstream->flags, atbus_connection_handle_flags_t::kReady) ||
-          get_available_next_hop(get_owner()->get_bus_node(), target_bus_id) == target_upstream_id) {
-        set_handle_ready(handle);
-      } else {
-        set_handle_unready(handle);
-      }
-      return true;
+  if (!direct && upstream_iter != handles_.end() && upstream_iter->second) {
+    auto upstream = upstream_iter->second;
+    if (!bind_connection_handle_proxy(handle, *upstream)) {
+      return false;
     }
+
+    // 只验证了当前目标的下一跳，不能通过共享代理唤醒其他分支。
+    const auto next_hop = get_available_next_hop(get_owner()->get_bus_node(), target_bus_id);
+    if (next_hop == target_upstream_id ||
+        (next_hop != 0 && check_flag(upstream->flags, atbus_connection_handle_flags_t::kReady))) {
+      set_handle_ready(handle, upstream_changed);
+    } else {
+      set_handle_unready(handle);
+    }
+    return true;
   }
 
   // 重算时可能复用旧代理的上游，等新路径确定后再回收。
   auto old_proxy = unbind_connection_handle_proxy(*handle);
   auto cleanup_proxy = gsl::finally([this, &old_proxy]() { release_idle_proxy(old_proxy); });
   if (direct) {
-    set_handle_ready(handle);
+    // 物理连接可能比拓扑 PUT 更早就绪，此时下游才有可用路由。
+    set_handle_ready(handle, true);
     return true;
   }
 
@@ -771,8 +781,15 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
     return;
   }
 
-  // 新消息只恢复这条路径上已暂停的重连，不打断正在退避的共享代理。
   auto target = iter->second;
+  // 跨级代理可能跳过已迁移的上游。旧代理仍在线时，首次入队就要重查转发路径。
+  if (target->can_refresh_indirect_proxy() &&
+      !check_flag(target->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
+    refresh_proxy_route(target, false);
+    return;
+  }
+
+  // 新消息只恢复这条路径上已暂停的重连，不打断正在退避的共享代理。
   atbus_connection_handle_ptr_t restart;
   atbus::bus_id_t ready_bus_id = 0;
   for (; iter != handles_.end() && iter->second; iter = handles_.find(iter->second->proxy_bus_id)) {
@@ -796,7 +813,7 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
         return;
       }
       if (0 == hop.proxy_bus_id) {
-        // 保留仍与拓扑一致的暂停链路，后续祖先换绑时才能收到对应的更新。
+        // 保留仍与拓扑一致的暂停链路，后续上游换绑时才能收到对应的更新。
         auto peer = get_owner()->get_bus_node()->get_topology_registry()->get_peer(target->current_bus_id);
         while (peer && peer->get_upstream() && peer->get_upstream()->get_bus_id() == target->proxy_bus_id) {
           auto parent = handles_.find(target->proxy_bus_id);
@@ -809,10 +826,7 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
         }
         auto proxy = mutable_connection_handle(ready_bus_id, nullptr);
         if (try_bind_connection_handle_proxy(target, proxy)) {
-          // 中间的拓扑通知可能被合并。缓存直属上游，不能用物理下一跳代替。
-          if (peer != nullptr) {
-            target->topology_upstream_bus_id = peer->get_upstream() != nullptr ? peer->get_upstream()->get_bus_id() : 0;
-          }
+          // 仅切换发送路径。直属上游由拓扑通知更新。
           set_handle_ready(target);
         }
         return;
@@ -875,11 +889,11 @@ int atapp_connector_atbus::on_remove_endpoint(const atbus::node &, atbus::endpoi
     return res;
   }
 
-  // 物理下一跳断开后，代理及其下游都不可再用。上、下游仍由总线恢复连接。
+  // 直连可能先于拓扑 PUT 恢复又断开，缓存的代理关系不保证仍有可用路由。
   const auto relation = get_owner()->get_topology_relation(ep_bus_id, nullptr);
   const bool direct_peer = handle->proxy_bus_id == 0 && (relation == atbus::topology_relation_type::kSameUpstreamPeer ||
                                                          relation == atbus::topology_relation_type::kOtherUpstreamPeer);
-  if (0 == handle->proxy_bus_id) {
+  if (0 == handle->proxy_bus_id || get_available_next_hop(get_owner()->get_bus_node(), ep_bus_id) == 0) {
     set_handle_unready(handle, true);
     // 下游换绑可能回收旧代理，也可能创建新句柄并使迭代器失效。
     iter = handles_.find(ep_bus_id);
@@ -1035,13 +1049,14 @@ void atapp_connector_atbus::resume_handle_discovery(const etcd_discovery_node &d
   try_direct_reconnect(handle);
 }
 
-void atapp_connector_atbus::set_handle_ready(const atbus_connection_handle_ptr_t &handle) {
+void atapp_connector_atbus::set_handle_ready(const atbus_connection_handle_ptr_t &handle, bool refresh_downstream) {
   if (!handle) {
     return;
   }
 
   // 上游重连时可能仍标记为就绪，需重新唤醒断网期间发送失败的下游。
-  if (check_flag(handle->flags, atbus_connection_handle_flags_t::kReady) && handle->reconnect_retry_times == 0) {
+  if (!refresh_downstream && check_flag(handle->flags, atbus_connection_handle_flags_t::kReady) &&
+      handle->reconnect_retry_times == 0) {
     return;
   }
   set_flag(handle->flags, atbus_connection_handle_flags_t::kReady, true);
@@ -1069,17 +1084,16 @@ void atapp_connector_atbus::set_handle_ready(const atbus_connection_handle_ptr_t
   std::unordered_set<atbus::bus_id_t> copy_downstream_bus_id = handle->proxy_for_bus_id;
   for (auto downstream_handle_id : copy_downstream_bus_id) {
     auto iter = handles_.find(downstream_handle_id);
-    if (iter == handles_.end() || !iter->second) {
+    if (iter == handles_.end() || !iter->second || iter->second->proxy_bus_id != handle->current_bus_id) {
       invalid_downstream.insert(downstream_handle_id);
       continue;
     }
-    // 共享代理的其他分支可能已经迁移，或仍在等待自己的拓扑恢复。
-    if ((copy_downstream_bus_id.size() > 1 ||
-         check_flag(iter->second->flags, atbus_connection_handle_flags_t::kLostTopology)) &&
-        get_available_next_hop(get_owner()->get_bus_node(), downstream_handle_id) == 0) {
+    // 即使只有一个下游，物理代理也可能不在该目标当前的总线路径上。
+    if (get_available_next_hop(get_owner()->get_bus_node(), downstream_handle_id) == 0) {
       continue;
     }
-    set_handle_ready(iter->second);
+    // 中间代理可能一直就绪，仍需唤醒更深层发送失败的目标。
+    set_handle_ready(iter->second, true);
   }
 
   for (auto id : invalid_downstream) {
@@ -1120,10 +1134,8 @@ void atapp_connector_atbus::set_handle_unready(const atbus_connection_handle_ptr
       continue;
     }
     set_handle_unready(iter->second);
-    // 跨级代理可能跳过已迁移的祖先，目标自身没有 PUT。仅在物理代理断开时重查这些下游。
-    const auto parent = iter->second->topology_upstream_bus_id;
-    if (proxy_disconnected && parent != 0 && parent != handle->current_bus_id &&
-        !check_flag(iter->second->flags, atbus_connection_handle_flags_t::kLostTopology)) {
+    // 跨级代理断开时，目标自身可能没有收到 PUT。
+    if (proxy_disconnected && iter->second->can_refresh_indirect_proxy()) {
       // 换绑可能同步释放原句柄，不能持有映射中元素的引用。
       auto downstream = iter->second;
       refresh_proxy_route(downstream, false);

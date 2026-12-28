@@ -2610,9 +2610,9 @@ LIBATAPP_MACRO_API void app::remove_endpoint(const atapp_endpoint::ptr_t &enpoin
     }
   }
 
-  if (enpoint) {
-    atapp_endpoint::internal_accessor::close(*enpoint);
-  }
+  // 取消回调可能释放调用方传入的最后一个强引用。
+  auto keep_alive = enpoint;
+  atapp_endpoint::internal_accessor::close(*keep_alive);
 }
 
 atapp_endpoint::ptr_t app::index_endpoint(const atapp::protocol::atapp_discovery &info, bool create) {
@@ -2671,13 +2671,19 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
   atapp_endpoint::ptr_t ret;
   if (id != 0) {
     auto by_id = endpoint_index_by_id_.find(id);
-    if (by_id != endpoint_index_by_id_.end() && by_id->second->get_name() == name) {
+    const bool same_node = by_id != endpoint_index_by_id_.end() && by_id->second->get_discovery() == discovery;
+    if (same_node || (by_id != endpoint_index_by_id_.end() && by_id->second->get_name() == name)) {
       // 旧 ID 重连不能覆盖同名新实例的索引。
       ret = by_id->second;
-    } else {
-      // 只有首次创建或名称冲突才查服务发现。旧快照不能撤销同一 ID 的更名。
+    }
+    if (!ret || (!same_node && discovery->get_version().modify_revision > 0)) {
+      // 跨 context 的版本不可比较，使用该 ID 当前的注册信息。
       auto current = get_discovery_node_by_id(id);
-      if (current && current->get_discovery_info().name() != name) {
+      if (current && current != discovery &&
+          (current->get_discovery_info().name() != name ||
+           (discovery->get_version().modify_revision > 0 &&
+            (current->get_context_addr() != discovery->get_context_addr() ||
+             current->get_version().modify_revision > discovery->get_version().modify_revision)))) {
         return mutable_endpoint(current);
       }
     }
@@ -2698,7 +2704,7 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
     auto guard =
         gsl::finally([&]() { atapp_endpoint::internal_accessor::end_connect(*ret, now + conf_.timer_tick_interval); });
     ret->add_waker(get_next_tick_time());
-    atapp_connection_handle::ptr_t handle = std::make_shared<atapp_connection_handle>();
+    const auto handle = std::make_shared<atapp_connection_handle>();
 
     bool is_loopback = (0 == id || id == get_app_id()) && (name.empty() || name == get_app_name());
 
@@ -2720,7 +2726,7 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
     } else {
       int32_t gateway_size = discovery->get_ingress_size();
       discovery->reset_ingress_index();
-      for (int32_t i = 0; handle && i < gateway_size; ++i) {
+      for (int32_t i = 0; i < gateway_size; ++i) {
         atbus::channel::channel_address_t addr;
         const atapp::protocol::atapp_gateway &gateway = discovery->next_ingress_gateway();
         if (!match_gateway(gateway)) {
@@ -2755,16 +2761,9 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
           continue;
         }
 
-        int res = connector_protocol->on_start_connect(*discovery, *ret, addr, handle);
-        if (atapp_endpoint::internal_accessor::is_closing(*ret)) {
-          // 回调已移除端点。让连接器按正常关闭流程释放已接管的句柄，不再尝试其他地址。
-          if (handle.use_count() > 1) {
-            atapp_connector_bind_helper::bind(*handle, *connector_protocol);
-            atapp_connector_bind_helper::unbind(*handle, *connector_protocol);
-          }
-          break;
-        }
-        if (0 == res && handle.use_count() > 1) {
+        const int res = connector_protocol->on_start_connect(*discovery, *ret, addr, handle);
+        const bool retained = handle.use_count() > 1;
+        if (0 == res && retained && !handle->is_closing() && !atapp_endpoint::internal_accessor::is_closing(*ret)) {
           atapp_connector_bind_helper::bind(*handle, *connector_protocol);
           atapp_endpoint_bind_helper::bind(*handle, *ret);
 
@@ -2774,6 +2773,19 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
         }
         FWLOGINFO("skip address {} of atapp endpoint {}({}) with handle {}, connect result {}", ret->get_id(),
                   ret->get_name(), addr.address, reinterpret_cast<const void *>(handle.get()), res);
+        if (retained) {
+          // 尚未绑定，直接通知失败的连接器释放句柄，避免把旧引用误判为下一次接管。
+          handle->close();
+          connector_protocol->on_close_connection(*handle);
+          if (handle.use_count() != 1) {
+            break;
+          }
+        }
+        // on_close_connection 也可能移除端点。
+        if (i + 1 == gateway_size || atapp_endpoint::internal_accessor::is_closing(*ret)) {
+          break;
+        }
+        atapp_connector_bind_helper::reset_for_retry(*handle);
       }
     }
   }
@@ -3397,7 +3409,8 @@ int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_t
         }
 
         // Delay recycle
-        if (!ep->has_connection_handle() && 0 == ep->get_pending_message_count()) {
+        if (!ep->has_connection_handle() && 0 == ep->get_pending_message_count() &&
+            !atapp_endpoint::internal_accessor::is_closing(*ep)) {
           if (tick_timer_.last_tick_timepoint >= ep->get_gc_timepoint()) {
             remove_endpoint(ep);
           } else {
