@@ -68,6 +68,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
  private:
   friend class app;
+  friend struct atapp_endpoint_bind_helper;
 
 #if !defined(NDEBUG)
   friend class test_access;
@@ -104,8 +105,9 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
   static bool need_keep_handle(const atbus_connection_handle_data &handle_data) noexcept;
   bool has_downstream(const atapp_endpoint &endpoint) const noexcept;
+  bool is_reconnect_suspended(const atapp_connection_handle &handle) const noexcept;
   bool check_handle_leak(const atbus_connection_handle_ptr_t &handle, bool odd);
-  void release_leaked_handle(atbus_connection_handle_ptr_t handle, bool odd);
+  void repair_or_release_handle(atbus_connection_handle_ptr_t handle, bool odd);
 
   int on_update_endpoint(const atbus::node &n, const atbus::endpoint *ep, int res);
   int on_add_endpoint(const atbus::node &n, atbus::endpoint *ep, int res);

@@ -2702,7 +2702,7 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
     ret = index_endpoint(discovery->get_discovery_info(), true);
   }
   if (ret != nullptr) {
-    atapp_endpoint::internal_accessor::refresh_discovery(*ret, discovery);
+    atapp_endpoint::internal_accessor::refresh_discovery(*ret, discovery, false);
   }
 
   // A cached endpoint can outlive its last handle. on_start_connect may send again before bind.
@@ -3497,7 +3497,7 @@ void app::check_endpoint_leaks() {
 
   if (scan.phase == endpoint_check_t::kHandles) {
     auto check = [&](const auto &handle) { return atbus_connector_->check_handle_leak(handle, scan.odd); };
-    auto release = [&](const auto &handle) { atbus_connector_->release_leaked_handle(handle, scan.odd); };
+    auto release = [&](const auto &handle) { atbus_connector_->repair_or_release_handle(handle, scan.odd); };
     if (atbus_connector_ && !scan_index(atbus_connector_->handles_, scan.id, check, release)) {
       return;
     }
@@ -3515,9 +3515,11 @@ void app::check_endpoint_leaks() {
     auto ep = record.endpoint.lock();
     const bool orphan = !ep || atapp_endpoint::internal_accessor::is_closing(*ep);
     if (orphan && record.suspect) {
-      iter = endpoint_waker_.erase(iter);
+      endpoint_waker_.erase(iter);
       FWLOGWARNING("atapp {:#x} release orphan endpoint waker {} at {:%F %T}", get_app_id(),
                    reinterpret_cast<const void *>(scan.waker.second), scan.waker.first);
+      // 日志回调可能删除或重新安排下一条唤醒。
+      iter = endpoint_waker_.upper_bound(scan.waker);
     } else {
       record.suspect = orphan;
       ++iter;
@@ -4066,6 +4068,11 @@ LIBATAPP_MACRO_API int app::trigger_event_on_forward_request(const message_sende
 
 LIBATAPP_MACRO_API int app::trigger_event_on_forward_response(const message_sender_t &source, const message_t &msg,
                                                               int32_t error_code) {
+  // 本地超时、关闭和发送失败使用本端 ID，不能为已替换的端点续期。
+  if (source.remote && source.direct_source_id != 0 && source.direct_source_id != get_id() &&
+      atapp_endpoint::internal_accessor::is_replaced(*source.remote)) {
+    atapp_endpoint::internal_accessor::defer_replaced_endpoint(*source.remote);
+  }
   if (evt_on_forward_response_) {
     if (source.remote != nullptr) {
       atapp_endpoint::internal_accessor::touch(*source.remote);
@@ -4077,16 +4084,19 @@ LIBATAPP_MACRO_API int app::trigger_event_on_forward_response(const message_send
 }
 
 LIBATAPP_MACRO_API void app::trigger_event_on_discovery_event(etcd_discovery_action_t action,
-                                                              const etcd_discovery_node::ptr_t &node) {
+                                                              const etcd_discovery_node::ptr_t &discovery) {
+  // 入参可能引用端点的 discovery_，回调期间换绑节点不能改变本次通知。
+  const auto node = discovery;
+  atapp_endpoint::ptr_t ep;
   if (node) {
     const atapp::protocol::atapp_discovery &discovery_info = node->get_discovery_info();
     if (action == etcd_discovery_action_t::kPut) {
       FWLOGINFO("app {}({}, type={}:{}) got a PUT discovery event({}({}, type={}:{}))", get_app_name(), get_app_id(),
                 get_type_id(), get_type_name(), discovery_info.name(), discovery_info.id(), discovery_info.type_id(),
                 discovery_info.type_name());
-      auto ep = index_endpoint(discovery_info, false);
+      ep = index_endpoint(discovery_info, false);
       if (ep != nullptr) {
-        ep->update_discovery(node);
+        atapp_endpoint::internal_accessor::refresh_discovery(*ep, node, true);
       }
     } else {
       FWLOGINFO("app {}({}, type={}:{}) got a DELETE discovery event({}({}, type={}:{})", get_app_name(), get_app_id(),
@@ -4096,6 +4106,11 @@ LIBATAPP_MACRO_API void app::trigger_event_on_discovery_event(etcd_discovery_act
   }
 
   std::lock_guard<std::recursive_mutex> lock(connectors_lock_);
+  // 重入时仍更新端点和索引，跳过本次连接器通知。
+  if (check_flag(flag_t::kNotifyingDiscovery)) {
+    return;
+  }
+  flag_guard_t guard(*this, flag_t::kNotifyingDiscovery);
   for (std::list<std::shared_ptr<atapp_connector_impl>>::const_iterator iter = connectors_.begin();
        iter != connectors_.end(); ++iter) {
     if (*iter) {

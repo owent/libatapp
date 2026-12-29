@@ -10,6 +10,7 @@
 #include <new>
 
 #include "atframe/atapp.h"
+#include "atframe/connectors/atapp_connector_atbus.h"
 #include "atframe/connectors/atapp_endpoint.h"
 
 LIBATAPP_MACRO_NAMESPACE_BEGIN
@@ -83,11 +84,19 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::bind(atapp_con
   atapp_endpoint::internal_accessor::touch(endpoint);
   handle.endpiont_ = &endpoint;
   endpoint.refer_connections_.insert(&handle);
+  bool wake = handle.is_ready();
   if (previous != nullptr) {
+    // 暂停状态随句柄迁移，待发队列和通知订阅属于端点。
+    auto *atbus = endpoint.get_owner()->get_atbus_connector().get();
+    if (atbus && handle.get_connector() == atbus && atbus->is_reconnect_suspended(handle)) {
+      endpoint.flags_ |= atapp_endpoint::kNotifyOnNextSend;
+      // 如果pending_message_不为空，则本来就有waker。所以只有为空时需要补一个waker以防泄露。
+      wake = endpoint.pending_message_.empty();
+    }
     unbind(handle, *previous);
   }
 
-  if (handle.is_ready()) {
+  if (wake) {
     app *owner = endpoint.get_owner();
     if (nullptr != owner) {
       endpoint.add_waker(owner->get_next_tick_time());

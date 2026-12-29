@@ -186,6 +186,11 @@ class LIBATAPP_MACRO_API_SYMBOL_VISIBLE atapp_connector_impl {
                                                               gsl::span<const unsigned char> data,
                                                               const atapp::protocol::atapp_metadata *metadata);
 
+  /**
+   * @brief Called when the app dispatches a service discovery event.
+   * @note Do not trigger another discovery event from this callback. The app applies nested endpoint updates
+   *       but skips nested notifications to all connectors, even for other endpoints.
+   */
   LIBATAPP_MACRO_API virtual void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &);
 
   /**

@@ -357,6 +357,119 @@ static bool exhaust_proxy_retries(atapp::app &root, atapp::app_id_t proxy_id) {
   return stopped.exists && stopped.timer_handle.expired();
 }
 
+static void check_suspended_rebind(bool pending) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto connector = root.get_atbus_connector();
+  put_topology_peer(root, 4, root.get_app_id());
+  auto node = make_downstream_discovery(4);
+  auto old = root.mutable_endpoint(node);
+  atapp::test_access::set_ready(connector, 4);
+  auto *handle = old ? old->get_ready_connection_handle() : nullptr;
+  CASE_EXPECT_TRUE(handle != nullptr);
+  if (!handle) return;
+  atapp::test_access::set_unready(connector, 4);
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "old"));
+  if (!exhaust_proxy_retries(root, 4)) return;
+  CASE_EXPECT_TRUE(old->has_connection_handle() && old->get_pending_message_count() == 1);
+  if (!old->has_connection_handle()) return;
+
+  auto target = atapp::atapp_endpoint::create(root);
+  target->update_discovery(node);
+  const unsigned char data[] = "new";
+  uint64_t seq = 1;
+  if (pending) {
+    CASE_EXPECT_EQ(0, target->push_forward_message(100, seq, {data, sizeof(data) - 1}, nullptr));
+  }
+  target->add_connection_handle(*handle);
+  CASE_EXPECT_FALSE(old->has_connection_handle());
+  CASE_EXPECT_TRUE(target->has_connection_handle());
+  CASE_EXPECT_EQ(1u, old->get_pending_message_count());
+  atapp::test_access::set_sys_now(root.get_next_tick_time());
+  root.tick();
+  if (pending) {
+    CASE_EXPECT_TRUE(atapp::test_access::handle_info(connector, 4).timer_handle.expired());
+    ++seq;
+    CASE_EXPECT_EQ(0, target->push_forward_message(100, seq, {data, sizeof(data) - 1}, nullptr));
+    const auto state = atapp::test_access::handle_info(connector, 4);
+    CASE_EXPECT_EQ(2u, target->get_pending_message_count());
+    CASE_EXPECT_TRUE(state.exists && !state.timer_handle.expired());
+    CASE_EXPECT_EQ(1u, state.reconnect_retry_times);
+  } else {
+    CASE_EXPECT_FALSE(target->has_connection_handle());
+    CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 4));
+  }
+  root.remove_endpoint(target);
+}
+
+enum class warning_recovery { topology_ready, topology_unready, retry_ready };
+
+static void check_timer_warning_recovery(warning_recovery recovery) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto connector = root.get_atbus_connector();
+  put_topology_peer(root, 4, root.get_app_id());
+  auto ep = root.mutable_endpoint(make_downstream_discovery(4));
+  CASE_EXPECT_TRUE(ep && ep->has_connection_handle());
+  if (!ep || !ep->has_connection_handle()) return;
+  const bool topology = recovery != warning_recovery::retry_ready;
+  if (topology) {
+    atapp::test_access::set_ready(connector, 4);
+    delete_topology_peer(root, 4);
+    if (recovery == warning_recovery::topology_unready) {
+      // The topology deadline precedes the next retry on the same timer.
+      const auto deadline = atapp::test_access::handle_info(connector, 4).lost_topology_timeout;
+      atapp::test_access::set_sys_now(deadline - std::chrono::seconds(1));
+      root.tick();
+      atapp::test_access::set_unready(connector, 4);
+    }
+  }
+  const auto initial = atapp::test_access::handle_info(connector, 4);
+  using logger = atfw::util::log::log_wrapper;
+  auto *sink = logger::mutable_log_cat(logger::categorize_t::DEFAULT);
+  CASE_EXPECT_TRUE(sink != nullptr);
+  if (!sink) return;
+  bool recovered = false;
+  sink->add_sink([&](const atfw::util::log::log_formatter::caller_info_t &, atfw::util::nostd::string_view text) {
+    if (text.find(topology ? "for lost topology timeout" : "exceeded max try times") ==
+        atfw::util::nostd::string_view::npos)
+      return;
+    recovered = true;
+    if (topology) {
+      put_topology_peer(root, 4, root.get_app_id());
+    } else {
+      atapp::test_access::set_ready(connector, 4);
+    }
+  });
+  auto restore_log = gsl::finally([&]() { sink->pop_sink(); });
+  const auto limit = root.get_origin_configure().bus().reconnect_max_try_times();
+  for (uint32_t i = 0; !recovered && i < limit; ++i) {
+    const auto state = atapp::test_access::handle_info(connector, 4);
+    CASE_EXPECT_TRUE(!state.timer_handle.expired());
+    if (state.timer_handle.expired()) return;
+    atapp::test_access::set_sys_now(state.pending_timer_timeout);
+    root.tick();
+  }
+  CASE_EXPECT_TRUE(recovered);
+  CASE_EXPECT_FALSE(atapp::test_access::has_lost_topology(connector, 4));
+  if (recovery == warning_recovery::topology_unready) {
+    const auto state = atapp::test_access::handle_info(connector, 4);
+    CASE_EXPECT_TRUE(state.exists && !state.timer_handle.expired());
+    CASE_EXPECT_TRUE(state.pending_timer_timeout == initial.reconnect_next_timepoint);
+    CASE_EXPECT_EQ(initial.reconnect_retry_times, state.reconnect_retry_times);
+    return;
+  }
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, 4));
+  CASE_EXPECT_TRUE(ep->get_ready_connection_handle() != nullptr);
+  CASE_EXPECT_TRUE(atapp::test_access::handle_info(connector, 4).timer_handle.expired());
+}
+
 static bool setup_suspended_proxy(atapp::app &root) {
   if (!setup_passive_proxy_chain(root) || !root.mutable_endpoint(make_downstream_discovery(3))) return false;
   auto connector = root.get_atbus_connector();
@@ -960,6 +1073,217 @@ CASE_TEST(atapp_topology_change, patrol_requires_two_rounds_for_name_only_and_du
   CASE_EXPECT_EQ(current.get(), root.get_endpoint("current"));
 }
 
+CASE_TEST(atapp_topology_change, direct_discovery_update_preserves_endpoint_identity_and_indexes) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  put_topology_peer(root, 4, root.get_app_id());
+  auto old = root.mutable_endpoint(make_downstream_discovery(4, "worker"));
+  auto current = make_handleless_endpoint(root, 5, "other");
+  CASE_EXPECT_TRUE(old && current && old->has_connection_handle());
+  if (!old || !current) return;
+  atapp::test_access::set_ready(root.get_atbus_connector(), 4);
+  auto replacement = make_downstream_discovery(5, "worker");
+  current->update_discovery(replacement);
+  CASE_EXPECT_TRUE(root.get_endpoint("other") == nullptr);
+  CASE_EXPECT_EQ(current.get(), root.get_endpoint("worker"));
+  CASE_EXPECT_EQ(old.get(), root.get_endpoint(4));
+  // The incoming ID selects the destination even when the update arrives via the old endpoint.
+  auto refreshed = make_downstream_discovery(5, "worker");
+  old->update_discovery(refreshed);
+  CASE_EXPECT_EQ(4u, old->get_id());
+  CASE_EXPECT_TRUE(current->get_discovery() == refreshed);
+  root.remove_endpoint(5);
+  atapp::atapp_endpoint::weak_ptr_t watcher = current;
+  current.reset();
+  CASE_EXPECT_TRUE(watcher.expired());
+  CASE_EXPECT_TRUE(root.get_endpoint("worker") == nullptr && root.get_endpoint("other") == nullptr);
+  atapp::test_access::set_sys_now(old->get_gc_timepoint());
+  root.tick();
+  CASE_EXPECT_TRUE(root.get_endpoint(4) == nullptr);
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(root.get_atbus_connector(), 4));
+}
+
+CASE_TEST(atapp_topology_change, direct_discovery_put_replaces_and_restores_name) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  put_topology_peer(root, 4, root.get_app_id());
+  auto node = make_downstream_discovery(4, "worker");
+  root.get_service_discovery_module()->get_global_discovery().add_node(node);
+  auto old = root.mutable_endpoint(node);
+  CASE_EXPECT_TRUE(old && old->has_connection_handle());
+  if (!old || !old->has_connection_handle()) return;
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "pending"));
+  old->update_discovery(make_downstream_discovery(5, "worker"));
+  CASE_EXPECT_TRUE(root.get_endpoint("worker") == nullptr && root.get_endpoint(5) == nullptr);
+  CASE_EXPECT_EQ(old.get(), root.get_endpoint(4));
+  CASE_EXPECT_EQ(1u, old->get_pending_message_count());
+  CASE_EXPECT_TRUE(old->get_discovery() == node && root.get_discovery_node_by_name("worker") == node);
+  const auto deadline = old->get_gc_timepoint();
+  // An incremental PUT of the same node must restore its name and cancel replacement GC.
+  old->update_discovery(old->get_discovery());
+  CASE_EXPECT_EQ(old.get(), root.get_endpoint("worker"));
+  atapp::test_access::set_ready(root.get_atbus_connector(), 4);
+  atapp::test_access::set_sys_now(deadline);
+  root.tick();
+  CASE_EXPECT_EQ(old.get(), root.get_endpoint(4));
+  CASE_EXPECT_EQ(old.get(), root.get_endpoint("worker"));
+}
+
+CASE_TEST(atapp_topology_change, direct_discovery_put_notifies_after_indexing) {
+  struct observer : atapp::atapp_connector_impl {
+    explicit observer(atapp::app &owner) : atapp_connector_impl(owner) {}
+    uint32_t get_address_type(const atbus::channel::channel_address_t &) const noexcept override { return 0; }
+    void on_discovery_event(atapp::etcd_discovery_action_t action,
+                            const atapp::etcd_discovery_node::ptr_t &node) override {
+      if (action != atapp::etcd_discovery_action_t::kPut || !node) return;
+      ++puts;
+      auto *ep = get_owner()->get_endpoint(node->get_discovery_info().id());
+      CASE_EXPECT_TRUE(ep && ep == get_owner()->get_endpoint(node->get_discovery_info().name()) &&
+                       ep->get_discovery() == node);
+    }
+    size_t puts = 0;
+  };
+  atapp::app root;
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto ep = make_handleless_endpoint(root, 0, "worker");
+  auto connector = root.add_connector<observer>();
+  CASE_EXPECT_TRUE(ep && connector);
+  if (!ep || !connector) return;
+  auto node = make_downstream_discovery(4, "worker");
+  ep->update_discovery(node);
+  CASE_EXPECT_EQ(ep.get(), root.get_endpoint(4));
+  CASE_EXPECT_EQ(1u, connector->puts);
+  ep->update_discovery(node);
+  CASE_EXPECT_EQ(2u, connector->puts);
+  auto standalone = atapp::atapp_endpoint::create(root);
+  standalone->update_discovery(node);
+  CASE_EXPECT_TRUE(standalone->get_discovery() == node);
+  CASE_EXPECT_EQ(ep.get(), root.get_endpoint("worker"));
+  CASE_EXPECT_EQ(2u, connector->puts);
+}
+
+CASE_TEST(atapp_topology_change, discovery_reentry_updates_indexes_without_nested_notifications) {
+  struct observer : atapp::atapp_connector_impl {
+    explicit observer(atapp::app &owner) : atapp_connector_impl(owner) {}
+    uint32_t get_address_type(const atbus::channel::channel_address_t &) const noexcept override { return 0; }
+    void on_discovery_event(atapp::etcd_discovery_action_t action,
+                            const atapp::etcd_discovery_node::ptr_t &node) override {
+      if (action != atapp::etcd_discovery_action_t::kPut || !node) return;
+      puts.push_back(node->get_discovery_info().id());
+      // Reenter only once so a missing guard fails the count instead of recursing indefinitely.
+      if (puts.size() != 1) return;
+      auto *ep = get_owner()->get_endpoint(4);
+      auto *other = get_owner()->get_endpoint(5);
+      CASE_EXPECT_TRUE(ep && other);
+      if (!ep || !other) return;
+      auto original = node;
+      ep->update_discovery(node);
+      ep->update_discovery(renamed);
+      CASE_EXPECT_TRUE(node == original);
+      CASE_EXPECT_TRUE(ep->get_discovery() == renamed);
+      CASE_EXPECT_EQ(ep, get_owner()->get_endpoint(renamed->get_discovery_info().name()));
+      CASE_EXPECT_TRUE(get_owner()->get_endpoint(original->get_discovery_info().name()) == nullptr);
+      const auto old_name = other->get_name();
+      auto updated = make_downstream_discovery(5, old_name == "first" ? "second" : "first");
+      other->update_discovery(updated);
+      CASE_EXPECT_TRUE(other->get_discovery() == updated);
+      CASE_EXPECT_TRUE(get_owner()->get_endpoint(old_name) == nullptr);
+      CASE_EXPECT_EQ(other, get_owner()->get_endpoint(other->get_name()));
+    }
+    std::vector<uint64_t> puts;
+    atapp::etcd_discovery_node::ptr_t renamed;
+  };
+  atapp::app root;
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto ep = make_handleless_endpoint(root, 4, "initial");
+  auto other = make_handleless_endpoint(root, 5);
+  auto connector = root.add_connector<observer>();
+  CASE_EXPECT_TRUE(ep && other && connector);
+  if (!ep || !other || !connector) return;
+  for (bool manual : {false, true}) {
+    connector->puts.clear();
+    connector->renamed = make_downstream_discovery(4, manual ? "manual" : "watch");
+    if (manual) {
+      ep->update_discovery(ep->get_discovery());
+    } else {
+      root.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, ep->get_discovery());
+    }
+    CASE_EXPECT_TRUE(connector->puts == std::vector<uint64_t>({4}));
+    other->update_discovery(other->get_discovery());
+    ep->update_discovery(ep->get_discovery());
+    CASE_EXPECT_TRUE(connector->puts == std::vector<uint64_t>({4, 5, 4}));
+  }
+}
+
+CASE_TEST(atapp_topology_change, discovery_reentry_without_cached_endpoint) {
+  using action_t = atapp::etcd_discovery_action_t;
+  struct observer : atapp::atapp_connector_impl {
+    explicit observer(atapp::app &owner) : atapp_connector_impl(owner) {}
+    uint32_t get_address_type(const atbus::channel::channel_address_t &) const noexcept override { return 0; }
+    void on_discovery_event(action_t action, const atapp::etcd_discovery_node::ptr_t &node) override {
+      events.push_back(action);
+      if (events.size() != 1) return;
+      get_owner()->trigger_event_on_discovery_event(action_t::kPut, node);
+      get_owner()->trigger_event_on_discovery_event(action_t::kDelete, node);
+    }
+    std::vector<action_t> events;
+  };
+  atapp::app root;
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto connector = root.add_connector<observer>();
+  auto node = make_downstream_discovery(4);
+  for (auto action : {action_t::kPut, action_t::kDelete}) {
+    connector->events.clear();
+    root.trigger_event_on_discovery_event(action, node);
+    CASE_EXPECT_TRUE(connector->events == std::vector<action_t>({action}));
+    CASE_EXPECT_TRUE(root.get_endpoint(4) == nullptr);
+  }
+}
+
+CASE_TEST(atapp_topology_change, only_remote_response_defers_replacement_gc) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  put_topology_peer(root, 4, root.get_app_id());
+  auto ep = root.mutable_endpoint(make_downstream_discovery(4));
+  auto connector = root.get_atbus_connector();
+  atapp::test_access::set_ready(connector, 4);
+  CASE_EXPECT_TRUE(ep && ep->get_ready_connection_handle());
+  if (!ep || !ep->get_ready_connection_handle()) return;
+  root.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut,
+                                        make_downstream_discovery(5, "downstream-4"));
+  const auto deadline = ep->get_gc_timepoint();
+  atapp::test_access::set_sys_now(deadline - std::chrono::seconds(1));
+  root.tick();
+  // The same error can be generated locally or arrive from a remote relay.
+  connector->on_receive_forward_response(root.get_id(), ep->get_ready_connection_handle(), 100, 1,
+                                         EN_ATBUS_ERR_NODE_TIMEOUT, {}, nullptr);
+  CASE_EXPECT_TRUE(ep->get_gc_timepoint() == deadline);
+  connector->on_receive_forward_response(3, ep->get_id(), 100, 2, EN_ATBUS_ERR_NODE_TIMEOUT, {}, nullptr);
+  const auto extended = ep->get_gc_timepoint();
+  CASE_EXPECT_TRUE(extended > deadline);
+  atapp::test_access::set_sys_now(deadline);
+  root.tick();
+  CASE_EXPECT_EQ(ep.get(), root.get_endpoint(4));
+  atapp::test_access::set_sys_now(extended);
+  root.tick();
+  CASE_EXPECT_TRUE(root.get_endpoint(4) == nullptr);
+}
+
 CASE_TEST(atapp_topology_change, discovery_put_keeps_replacement_waker_until_deadline) {
   using patrol = atapp::endpoint_check_test;
   atapp::app root;
@@ -1063,6 +1387,35 @@ CASE_TEST(atapp_topology_change, patrol_rechecks_handle_and_preserves_ready_peer
   atapp::test_access::set_sys_now(ep->get_gc_timepoint());
   root.tick();
   CASE_EXPECT_TRUE(root.get_endpoint(4) == nullptr);
+}
+
+CASE_TEST(atapp_topology_change, patrol_restores_lost_topology_timer_on_ready_handle) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto connector = root.get_atbus_connector();
+  put_topology_peer(root, 4, root.get_app_id());
+  auto node = make_downstream_discovery(4);
+  root.get_service_discovery_module()->get_global_discovery().add_node(node);
+  auto ep = root.mutable_endpoint(node);
+  atapp::test_access::set_ready(connector, 4);
+  delete_topology_peer(root, 4);
+  auto state = atapp::test_access::handle_info(connector, 4);
+  CASE_EXPECT_TRUE(ep && atapp::test_access::has_lost_topology(connector, 4) && !state.timer_handle.expired());
+  if (!ep || state.timer_handle.expired()) return;
+  root.remove_custom_timer(state.timer_handle);
+  atapp::test_access::set_sys_now(state.lost_topology_timeout - std::chrono::seconds(1));
+  atapp::endpoint_check_test::round(root);
+  const auto repaired = atapp::test_access::handle_info(connector, 4);
+  CASE_EXPECT_TRUE(!repaired.timer_handle.expired() && atapp::test_access::is_ready(connector, 4));
+  CASE_EXPECT_TRUE(repaired.pending_timer_timeout == state.lost_topology_timeout);
+  atapp::test_access::set_sys_now(state.lost_topology_timeout);
+  root.tick();
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 4));
+  CASE_EXPECT_FALSE(ep->has_connection_handle());
+  CASE_EXPECT_TRUE(root.get_discovery_node_by_id(4) == node);
 }
 
 CASE_TEST(atapp_topology_change, patrol_releases_only_idle_unregistered_atbus_endpoints) {
@@ -1389,6 +1742,50 @@ CASE_TEST(atapp_topology_change, patrol_removes_only_expired_wakers_after_two_ro
   CASE_EXPECT_EQ(1u, patrol::wakers(root));
   root.remove_endpoint(live);
   CASE_EXPECT_EQ(0u, patrol::wakers(root));
+}
+
+CASE_TEST(atapp_topology_change, patrol_callback_removes_next_waker) {
+  using patrol = atapp::endpoint_check_test;
+  atapp::app root;
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto live = atapp::atapp_endpoint::create(root);
+  const auto deadline = root.get_last_tick_time() + std::chrono::hours(3);
+  atapp::atapp_endpoint::create(root)->add_waker(deadline);
+  live->add_waker(deadline + std::chrono::seconds(1));
+  atapp::atapp_endpoint::create(root)->add_waker(deadline + std::chrono::seconds(2));
+  patrol::round(root);
+  CASE_EXPECT_EQ(3u, patrol::wakers(root));
+  using logger = atfw::util::log::log_wrapper;
+  auto *sink = logger::mutable_log_cat(logger::categorize_t::DEFAULT);
+  CASE_EXPECT_TRUE(sink != nullptr);
+  if (!sink) return;
+  size_t warnings = 0;
+  sink->add_sink([&](const atfw::util::log::log_formatter::caller_info_t &, atfw::util::nostd::string_view text) {
+    if (text.find("release orphan endpoint waker") == atfw::util::nostd::string_view::npos) return;
+    if (++warnings == 1) root.remove_endpoint(live);
+  });
+  auto restore_log = gsl::finally([&]() { sink->pop_sink(); });
+  patrol::round(root);
+  CASE_EXPECT_EQ(2u, warnings);
+  CASE_EXPECT_EQ(0u, patrol::wakers(root));
+}
+
+CASE_TEST(atapp_topology_change, suspended_rebind_pending) { check_suspended_rebind(true); }
+
+CASE_TEST(atapp_topology_change, suspended_rebind_empty) { check_suspended_rebind(false); }
+
+CASE_TEST(atapp_topology_change, topology_put_during_timeout_warning) {
+  check_timer_warning_recovery(warning_recovery::topology_ready);
+}
+
+CASE_TEST(atapp_topology_change, topology_put_during_timeout_preserves_retry) {
+  check_timer_warning_recovery(warning_recovery::topology_unready);
+}
+
+CASE_TEST(atapp_topology_change, ready_during_retry_warning) {
+  check_timer_warning_recovery(warning_recovery::retry_ready);
 }
 
 CASE_TEST(atapp_topology_change, release_idle_proxy_chain) {

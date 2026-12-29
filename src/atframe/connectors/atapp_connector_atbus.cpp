@@ -5,6 +5,7 @@
 #include "atframe/connectors/atapp_connector_atbus.h"
 
 #include <string/string_format.h>
+#include <algorithm>
 #include <gsl/util>
 #include "detail/libatbus_config.h"
 
@@ -702,6 +703,10 @@ bool atapp_connector_atbus::check_handle_leak(const atbus_connection_handle_ptr_
   if (ep) {
     ep->flags_ &= ~atapp_endpoint::kCheckHandle;
   }
+  // 拓扑超时独立于就绪和下游状态。补定时器可能触发日志回调，交给巡检保存游标后处理。
+  if (check_flag(handle->flags, flag_t::kLostTopology) && handle->timer_handle.expired()) {
+    return true;
+  }
   if (!handle->proxy_for_bus_id.empty() || (ep && (ep->is_busy() || ep->get_pending_message_count() != 0))) {
     return false;
   }
@@ -733,8 +738,17 @@ bool atapp_connector_atbus::check_handle_leak(const atbus_connection_handle_ptr_
   return marked && (was_unregistered == unregistered);
 }
 
-void atapp_connector_atbus::release_leaked_handle(atbus_connection_handle_ptr_t handle, bool odd) {
+void atapp_connector_atbus::repair_or_release_handle(atbus_connection_handle_ptr_t handle, bool odd) {
   using flag_t = atbus_connection_handle_flags_t;
+  if (check_flag(handle->flags, flag_t::kLostTopology) && handle->timer_handle.expired()) {
+    auto timeout = handle->lost_topology_timeout;
+    if (handle->reconnect_next_timepoint != std::chrono::system_clock::from_time_t(0)) {
+      timeout = (std::min)(timeout, handle->reconnect_next_timepoint);
+    }
+    update_timer(handle, timeout);
+    return;
+  }
+
   const auto current = odd ? flag_t::kCheckOdd : flag_t::kCheckEven;
   const auto id = handle->current_bus_id;
   const bool unregistered = check_flag(handle->flags, flag_t::kCheckUnregistered);
@@ -767,6 +781,12 @@ void atapp_connector_atbus::release_leaked_handle(atbus_connection_handle_ptr_t 
   } else {
     remove_connection_handle(iter);
   }
+}
+
+bool atapp_connector_atbus::is_reconnect_suspended(const atapp_connection_handle &handle) const noexcept {
+  auto iter = handles_.find(handle.get_private_data_u64());
+  return iter != handles_.end() && iter->second && iter->second->app_handle.get() == &handle &&
+         check_flag(iter->second->flags, atbus_connection_handle_flags_t::kReconnectSuspended);
 }
 
 bool atapp_connector_atbus::has_downstream(const atapp_endpoint &endpoint) const noexcept {
@@ -1297,28 +1317,26 @@ void atapp_connector_atbus::update_timer(const atbus_connection_handle_ptr_t &ha
         FWLOGDEBUG("atbus timer callback fired for bus id {:#x}, retry_times={}", h->current_bus_id,
                    h->reconnect_retry_times);
 
-        // 检查handle是否仍然有效
+        const auto sys_now = app::get_sys_now();
+        auto topology_expired = [&]() {
+          return check_flag(h->flags, atbus_connection_handle_flags_t::kLostTopology) &&
+                 sys_now >= h->lost_topology_timeout;
+        };
+        if (topology_expired()) {
+          FWLOGWARNING("atbus node {:#x} remove connection handle to bus id {:#x} for lost topology timeout",
+                       self->get_owner()->get_app_id(), h->current_bus_id);
+        }
+
+        // 日志回调可能替换句柄或恢复拓扑。拓扑恢复后仍要处理同一定时器上的重连。
         auto iter = self->handles_.find(h->current_bus_id);
-        if (iter == self->handles_.end()) {
+        if (iter == self->handles_.end() || iter->second != h) {
           return;
         }
-        if (iter->second != h) {
+        if (topology_expired()) {
+          self->remove_connection_handle(iter);
           return;
         }
-
-        std::chrono::system_clock::time_point sys_now = app::get_sys_now();
-        std::chrono::system_clock::time_point next_timer_timeout = std::chrono::system_clock::from_time_t(0);
-
-        // 处理丢失拓扑后的重连超时则直接移除
-        if (check_flag(h->flags, atbus_connection_handle_flags_t::kLostTopology)) {
-          if (sys_now >= h->lost_topology_timeout) {
-            FWLOGWARNING("atbus node {:#x} remove connection handle to bus id {:#x} for lost topology timeout",
-                         self->get_owner()->get_app_id(), h->current_bus_id);
-            self->remove_connection_handle(iter);
-            return;
-          }
-          next_timer_timeout = h->lost_topology_timeout;
-        }
+        auto next_timer_timeout = h->lost_topology_timeout;
 
         // 就绪和暂停重连时都只保留拓扑失效定时器。
         if (check_flag(h->flags, atbus_connection_handle_flags_t::kReady) ||
@@ -1405,16 +1423,24 @@ bool atapp_connector_atbus::setup_reconnect_timer(const handle_map_t::iterator &
     return false;
   }
 
-  const auto &handle = iter->second;
+  auto handle = iter->second;
   if (check_flag(handle->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
     return false;
   }
   const auto &conf = get_owner()->get_origin_configure().bus();
   // 停止主动重连。已有队列等待总线恢复、新消息触发重拨或消息超时。
-  if (conf.reconnect_max_try_times() > 0 && handle->reconnect_retry_times >= conf.reconnect_max_try_times()) {
+  auto exhausted = [&]() {
+    const auto limit = get_owner()->get_origin_configure().bus().reconnect_max_try_times();
+    return limit > 0 && handle->reconnect_retry_times >= limit;
+  };
+  if (exhausted()) {
     FWLOGWARNING("atbus node {:#x} reconnect to bus id {:#x} exceeded max try times {}, stop reconnecting",
                  get_owner()->get_app_id(), iter->first, conf.reconnect_max_try_times());
-    stop_reconnect(handle);
+    auto current = handles_.find(handle->current_bus_id);
+    if (current != handles_.end() && current->second == handle &&
+        !check_flag(handle->flags, atbus_connection_handle_flags_t::kReady) && exhausted()) {
+      stop_reconnect(handle);
+    }
     return false;
   }
 

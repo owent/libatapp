@@ -219,8 +219,27 @@ LIBATAPP_MACRO_API const etcd_discovery_node::ptr_t &atapp_endpoint::get_discove
   return discovery_;
 }
 
+bool atapp_endpoint::internal_accessor::is_indexed(const atapp_endpoint &endpoint) noexcept {
+  const auto &owner = *endpoint.owner_;
+  auto by_id = owner.endpoint_index_by_id_.find(endpoint.get_id());
+  if (by_id != owner.endpoint_index_by_id_.end() && by_id->second.get() == &endpoint) {
+    return true;
+  }
+  auto by_name = owner.endpoint_index_by_name_.find(endpoint.get_name());
+  return by_name != owner.endpoint_index_by_name_.end() && by_name->second.get() == &endpoint;
+}
+
 LIBATAPP_MACRO_API void atapp_endpoint::update_discovery(const etcd_discovery_node::ptr_t &discovery) noexcept {
-  apply_discovery(discovery, true);
+  if (!discovery_ || !internal_accessor::is_indexed(*this)) {
+    apply_discovery(discovery, true);
+    return;
+  }
+  if (!discovery) {
+    internal_accessor::defer_replaced_endpoint(*this);
+    return;
+  }
+
+  owner_->trigger_event_on_discovery_event(etcd_discovery_action_t::kPut, discovery);
 }
 
 void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery, bool notified) noexcept {

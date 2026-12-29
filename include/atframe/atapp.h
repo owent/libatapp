@@ -78,6 +78,7 @@ class app {
     kInTick,
     kDestroying,
     kForkPrepared,
+    kNotifyingDiscovery,
     kFlagMax
   };
 

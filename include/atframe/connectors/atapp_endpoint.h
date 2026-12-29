@@ -68,8 +68,10 @@ class atapp_endpoint {
     static inline bool is_replaced(const atapp_endpoint &endpoint) noexcept {
       return (endpoint.flags_ & kReplaced) != 0;
     }
-    static inline void refresh_discovery(atapp_endpoint &endpoint, const etcd_discovery_node::ptr_t &discovery) {
-      endpoint.apply_discovery(discovery, false);
+    static bool is_indexed(const atapp_endpoint &endpoint) noexcept;
+    static inline void refresh_discovery(atapp_endpoint &endpoint, const etcd_discovery_node::ptr_t &discovery,
+                                         bool notified) {
+      endpoint.apply_discovery(discovery, notified);
     }
     static bool begin_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t now);
     static void end_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t retry_at);
