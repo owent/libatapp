@@ -979,13 +979,6 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
     return;
   }
 
-  // 跨级代理可能跳过已迁移的上游。旧代理仍在线时，首次入队就要重查转发路径。
-  if (target->can_refresh_indirect_proxy() &&
-      !check_flag(target->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
-    refresh_proxy_route(target, false);
-    return;
-  }
-
   // 新消息只恢复这条路径上已暂停的重连，不打断正在退避的共享代理。
   atbus_connection_handle_ptr_t restart;
   atbus::bus_id_t ready_bus_id = 0;
@@ -995,21 +988,37 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
     if (suspended && !restart) {
       // 总线路由和代理链可能异步更新，按目标消息实际使用的下一跳恢复。
       ready_bus_id = get_available_next_hop(get_owner()->get_bus_node(), endpoint.get_id());
-      // 没有可用下一跳时也可能已经换了上游，重启前先按当前拓扑选择代理。
-      if (current == target && target->can_refresh_indirect_proxy() && ready_bus_id != target->proxy_bus_id &&
-          !is_proxy_ready(target->proxy_bus_id)) {
-        refresh_proxy_route(target, false);
-        // 换绑可能已唤醒队列或关闭连接。仍暂停时沿新的代理链重启。
-        if (target->app_handle == nullptr || target->app_handle->get_endpoint() != &endpoint ||
-            !check_flag(target->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
-          return;
-        }
-      }
       // 直连目标仍需重拨，不能仅因总线可经上游转发就改走代理。
       if (0 == target->proxy_bus_id && ready_bus_id != target->current_bus_id) {
         ready_bus_id = 0;
       }
     }
+
+    // 首次入队沿代理链检查路由，保留各级已有的退避期限。
+    const bool check_upstream = !suspended && !restart;
+    if (check_upstream && 0 != hop.proxy_bus_id && hop.proxy_bus_id == hop.topology_upstream_bus_id) {
+      continue;
+    }
+    // 跨级代理可能跳过已迁移的节点。即使旧代理在线，新路径也可能尚未连通。
+    if (hop.can_refresh_indirect_proxy() &&
+        (0 == ready_bus_id ||
+         (current == target && ready_bus_id != hop.proxy_bus_id && !is_proxy_ready(hop.proxy_bus_id)))) {
+      const auto previous_proxy_id = hop.proxy_bus_id;
+      const bool refreshed = refresh_proxy_route(current, false);
+      if (target->app_handle == nullptr || target->app_handle->get_endpoint() != &endpoint ||
+          check_flag(target->flags, atbus_connection_handle_flags_t::kReady)) {
+        return;
+      }
+      // 当前跨级代理仍是合法祖先，但它自己的上游可能已经迁移。
+      if (check_upstream && refreshed && hop.proxy_bus_id == previous_proxy_id) {
+        continue;
+      }
+      // 仍暂停时沿新的代理链重启。
+      if (!suspended || !check_flag(hop.flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
+        return;
+      }
+    }
+
     if (0 != ready_bus_id) {
       if (hop.current_bus_id == ready_bus_id) {
         set_handle_ready(current);

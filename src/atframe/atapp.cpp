@@ -2716,8 +2716,7 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
     if (!atapp_endpoint::internal_accessor::begin_connect(*ret, now)) {
       return ret;
     }
-    auto guard =
-        gsl::finally([&]() { atapp_endpoint::internal_accessor::end_connect(*ret, now + conf_.timer_tick_interval); });
+    auto guard = gsl::finally([&]() { atapp_endpoint::internal_accessor::end_connect(*ret); });
     ret->add_waker(get_next_tick_time());
     const auto handle = std::make_shared<atapp_connection_handle>();
 

@@ -75,7 +75,7 @@ class atapp_endpoint {
       endpoint.apply_discovery(discovery, notified);
     }
     static bool begin_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t now);
-    static void end_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t retry_at);
+    static void end_connect(atapp_endpoint &endpoint);
   };
 
   UTIL_DESIGN_PATTERN_NOCOPYABLE(atapp_endpoint)

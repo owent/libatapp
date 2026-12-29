@@ -90,20 +90,21 @@ bool atapp_endpoint::internal_accessor::begin_connect(atapp_endpoint &endpoint,
   }
   endpoint.flags_ &= ~(kNotifyOnNextSend | kNotifyAfterBind);
   endpoint.flags_ |= kConnecting;
+  // 先设置本轮冷却，建连回调中的 discovery 更新可以立即解除它。kConnecting 仍阻止嵌套建连。
+  endpoint.next_connect_timepoint_ = now + endpoint.owner_->get_configure_timer_interval();
   return true;
 }
 
-void atapp_endpoint::internal_accessor::end_connect(atapp_endpoint &endpoint,
-                                                    atfw::util::time::time_utility::raw_time_t retry_at) {
+void atapp_endpoint::internal_accessor::end_connect(atapp_endpoint &endpoint) {
   if (is_closing(endpoint)) {
     return;
   }
-  const bool bound = endpoint.has_connection_handle();
   endpoint.flags_ &= ~kConnecting;
-  if (!bound) {
+  if (endpoint.has_connection_handle()) {
+    endpoint.next_connect_timepoint_ = std::chrono::system_clock::from_time_t(0);
+  } else {
     endpoint.flags_ &= ~(kNotifyOnNextSend | kNotifyAfterBind);
   }
-  endpoint.next_connect_timepoint_ = bound ? std::chrono::system_clock::from_time_t(0) : retry_at;
 }
 
 LIBATAPP_MACRO_API atapp_endpoint::atapp_endpoint(app &owner, construct_helper_t &)

@@ -1328,6 +1328,43 @@ CASE_TEST(atapp_connector, unversioned_discovery_refresh_reopens_failed_dial) {
 }
 
 #if !defined(NDEBUG)
+CASE_TEST(atapp_connector, discovery_refresh_during_failed_dial_reopens_same_tick) {
+  struct refreshing_connector : pending_test_connector {
+    using pending_test_connector::pending_test_connector;
+
+    int32_t on_start_connect(const atapp::etcd_discovery_node &discovery, atapp::atapp_endpoint &endpoint,
+                             const atbus::channel::channel_address_t &addr,
+                             const atapp::atapp_connection_handle::ptr_t &handle) override {
+      const auto result = pending_test_connector::on_start_connect(discovery, endpoint, addr, handle);
+      if (attempts == 1) {
+        auto node = endpoint.get_discovery();
+        auto info = node->get_discovery_info();
+        info.set_listen(0, "ready://localhost:2");
+        node->copy_from(info, atapp::etcd_data_version{}, 0);
+        endpoint.update_discovery(node);
+      }
+      return result;
+    }
+  };
+
+  pending_test_apps fixture;
+  const bool initialized = fixture.init<refreshing_connector>();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::test_access::set_sys_now(app.get_last_tick_time());
+  const unsigned char payload[] = "pending";
+  const gsl::span<const unsigned char> data{payload, sizeof(payload) - 1};
+  CASE_EXPECT_EQ(0, app.send_message(fixture.discovery, 201, data));
+  CASE_EXPECT_EQ(1, fixture.connector->attempts);
+  CASE_EXPECT_EQ(0, app.send_message(fixture.info.id(), 202, data));
+  CASE_EXPECT_EQ(2, fixture.connector->attempts);
+  atapp::test_access::set_sys_now(app.get_next_tick_time());
+  app.tick();
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({201, 202}));
+}
+
 CASE_TEST(atapp_connector, ready_queue_skips_expired_and_reschedules_remaining_messages) {
   pending_test_apps fixture;
   const bool initialized = fixture.init();
