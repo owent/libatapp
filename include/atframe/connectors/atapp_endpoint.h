@@ -6,6 +6,7 @@
 
 #include <config/atframe_utils_build_feature.h>
 #include <config/compiler_features.h>
+#include <nostd/nullability.h>
 
 #include <design_pattern/nomovable.h>
 #include <design_pattern/noncopyable.h>
@@ -146,7 +147,7 @@ class atapp_endpoint {
     kCheckHandle = 0x100,
   };
   uint16_t flags_ = 0;
-  app *owner_;
+  app *ATFW_UTIL_MACRO_NONNULL owner_;
   atfw::util::time::time_utility::raw_time_t nearest_waker_;
   atfw::util::time::time_utility::raw_time_t gc_timepoint_;
   weak_ptr_t watcher_;

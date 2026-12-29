@@ -97,10 +97,7 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::bind(atapp_con
   }
 
   if (wake) {
-    app *owner = endpoint.get_owner();
-    if (nullptr != owner) {
-      endpoint.add_waker(owner->get_next_tick_time());
-    }
+    endpoint.add_waker(endpoint.get_owner()->get_next_tick_time());
   }
 }
 
@@ -160,10 +157,7 @@ LIBATAPP_MACRO_API void atapp_connection_handle::set_ready() noexcept {
 
   // reactive endpoint and call retry_pending_messages()
   if (nullptr != endpiont_ && nullptr != connector_) {
-    app *owner = connector_->get_owner();
-    if (nullptr != owner) {
-      endpiont_->add_waker(owner->get_next_tick_time());
-    }
+    endpiont_->add_waker(connector_->get_owner()->get_next_tick_time());
   }
 }
 

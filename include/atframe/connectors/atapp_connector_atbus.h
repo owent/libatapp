@@ -107,7 +107,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   bool has_downstream(const atapp_endpoint &endpoint) const noexcept;
   bool is_reconnect_suspended(const atapp_connection_handle &handle) const noexcept;
   bool check_handle_leak(const atbus_connection_handle_ptr_t &handle, bool odd);
-  void repair_or_release_handle(atbus_connection_handle_ptr_t handle, bool odd);
+  void release_leaked_handle(atbus_connection_handle_ptr_t handle);
 
   int on_update_endpoint(const atbus::node &n, const atbus::endpoint *ep, int res);
   int on_add_endpoint(const atbus::node &n, atbus::endpoint *ep, int res);
@@ -122,6 +122,8 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   void resume_handle_discovery(const etcd_discovery_node &discovery);
   void set_handle_ready(const atbus_connection_handle_ptr_t &handle, bool refresh_downstream = false);
   void set_handle_unready(const atbus_connection_handle_ptr_t &handle, bool proxy_disconnected = false);
+  bool is_proxy_ready(atbus::bus_id_t proxy_bus_id) const noexcept;
+  void refresh_indirect_downstream(atbus::bus_id_t upstream_id, bool rebind_children);
   bool refresh_proxy_route(const atbus_connection_handle_ptr_t &handle, bool upstream_changed);
 
   bool need_timer(const atbus_connection_handle_ptr_t &handle) const noexcept;
@@ -129,7 +131,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   void remove_timer(const atbus_connection_handle_ptr_t &handle);
 
   void ensure_reconnect_timer(const atbus_connection_handle_ptr_t &handle);
-  bool setup_reconnect_timer(const handle_map_t::iterator &iter,
+  bool setup_reconnect_timer(atbus_connection_handle_ptr_t handle,
                              std::chrono::system_clock::time_point previous_timeout);
 
   int32_t try_direct_reconnect(const atbus_connection_handle_ptr_t &handle, bool should_scheduled = false);
@@ -157,6 +159,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
                                                 const atapp_connection_handle::ptr_t &handle);
 
   void remove_connection_handle(const handle_map_t::iterator &iter);
+  void remove_connection_handle(const atbus_connection_handle_ptr_t &handle);
   void stop_reconnect(atbus_connection_handle_ptr_t handle);
 
   bool try_bind_connection_handle_proxy(const atbus_connection_handle_ptr_t &target,

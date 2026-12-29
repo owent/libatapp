@@ -54,12 +54,7 @@ LIBATAPP_MACRO_API int32_t atapp_connector_loopback::on_start_connect(const etcd
 }
 
 LIBATAPP_MACRO_API int32_t atapp_connector_loopback::on_close_connection(atapp_connection_handle &handle) {
-  uintptr_t key = reinterpret_cast<uintptr_t>(&handle);
-  // remove handle
-  auto iter = handles_.find(key);
-  if (iter != handles_.end()) {
-    handles_.erase(iter);
-  }
+  handles_.erase(reinterpret_cast<uintptr_t>(&handle));
   return EN_ATBUS_ERR_SUCCESS;
 }
 
@@ -74,8 +69,9 @@ LIBATAPP_MACRO_API int32_t atapp_connector_loopback::on_send_forward_request(
     return EN_ATBUS_ERR_SUCCESS;
   }
 
-  uint64_t send_buffer_number = get_owner()->get_origin_configure().bus().send_buffer_number();
-  uint64_t send_buffer_size = get_owner()->get_origin_configure().bus().send_buffer_size();
+  const auto &bus = get_owner()->get_origin_configure().bus();
+  const auto send_buffer_number = bus.send_buffer_number();
+  const auto send_buffer_size = bus.send_buffer_size();
   if (send_buffer_number > 0 &&
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
       pending_message_count_ + 1 > send_buffer_number
@@ -114,9 +110,6 @@ LIBATAPP_MACRO_API void atapp_connector_loopback::on_receive_forward_response(
     app_id_t direct_source_id, atapp_connection_handle *handle, int32_t type, uint64_t msg_sequence, int32_t error_code,
     gsl::span<const unsigned char> data, const atapp::protocol::atapp_metadata *metadata) {
   auto *owner = get_owner();
-  if (nullptr == owner) {
-    return;
-  }
 
   // notify app
   app::message_t msg;
@@ -140,7 +133,7 @@ LIBATAPP_MACRO_API void atapp_connector_loopback::on_receive_forward_response(
     }
   }
 
-  get_owner()->trigger_event_on_forward_response(sender, msg, error_code);
+  owner->trigger_event_on_forward_response(sender, msg, error_code);
 }
 
 LIBATAPP_MACRO_API void atapp_connector_loopback::on_discovery_event(etcd_discovery_action_t,
@@ -150,9 +143,6 @@ LIBATAPP_MACRO_API int32_t atapp_connector_loopback::process(
     const atfw::util::time::time_utility::raw_time_t &max_end_timepoint, int32_t max_loop_messages) {
   int32_t ret = 0;
   auto *owner = get_owner();
-  if (nullptr == owner) {
-    return ret;
-  }
 
   if (max_loop_messages <= 0) {
     max_loop_messages = 1000;
@@ -170,8 +160,8 @@ LIBATAPP_MACRO_API int32_t atapp_connector_loopback::process(
       msg.type = pending_msg.type;
 
       app::message_sender_t sender;
-      sender.direct_source_id = owner->get_id();
       sender.id = owner->get_id();
+      sender.direct_source_id = sender.id;
       sender.name = owner->get_app_name();
       // endpoint maybe replaced in callback , so we need refind it every time
       if (0 == sender.id) {

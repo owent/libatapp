@@ -592,6 +592,14 @@ enum class route_update {
   compressed_route,
   compressed_route_deleted,
   compressed_route_pending,
+  compressed_route_queued,
+  compressed_route_parent_created,
+  compressed_route_grandparent_moved,
+  move_above_idle_parent,
+  move_above_proxy_only_parent,
+  move_connected_grandparent,
+  move_above_connected_grandparent,
+  restore_child_with_descendants,
   ready_intermediate,
   restore_parent_first,
   restore_same_parent,
@@ -725,6 +733,11 @@ static void check_return_to_original_proxy(atapp::app &root, atapp::app &middle,
   const auto deadline = atapp::test_access::handle_info(connector, 4).lost_topology_timeout;
   // If only 2 moved, etcd has no new PUT for 4.
   put_topology_peer(root, 2, root.get_app_id());
+  if (update == route_update::compressed_route) {
+    // A PUT alone does not replace the still-ready path through 5.
+    CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, 4));
+    CASE_EXPECT_EQ(5u, atapp::test_access::proxy_bus_id(connector, 4));
+  }
   if (!ancestor_only) put_topology_peer(root, 4, 2);
   setup_return_path();
   if (!ancestor_only) {
@@ -865,6 +878,101 @@ static void check_new_proxy_route(route_update update) {
   auto connector = root.get_atbus_connector();
   setup_receive_callback(leaf, "leaf");
   setup_forward_response_callback(root, "root");
+  const bool idle_parent =
+      update == route_update::move_above_idle_parent || update == route_update::move_above_proxy_only_parent;
+  const bool restore_child = update == route_update::restore_child_with_descendants;
+  const bool create_parent = update == route_update::compressed_route_parent_created || idle_parent || restore_child;
+  const bool move_above_grandparent = update == route_update::move_above_connected_grandparent;
+  const bool connect_grandparent = update == route_update::move_connected_grandparent || move_above_grandparent;
+  const bool use_grandparent =
+      update == route_update::compressed_route_grandparent_moved || connect_grandparent || idle_parent;
+  if (update == route_update::compressed_route_queued || create_parent || use_grandparent) {
+    // 4 initially routes via 3, skipping 2 and any intermediate ancestors.
+    root.remove_endpoint(4);
+    if (move_above_grandparent) {
+      put_topology_peer(root, 9, 3);
+    }
+    if (use_grandparent) {
+      put_topology_peer(root, 7, move_above_grandparent ? 9 : 3);
+      put_topology_peer(root, 2, 7);
+    }
+    auto target = root.mutable_endpoint(make_downstream_discovery(4));
+    CASE_EXPECT_TRUE(target != nullptr);
+    if (target == nullptr) return;
+    CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 2));
+    CASE_EXPECT_EQ(3u, atapp::test_access::proxy_bus_id(connector, 4));
+    if (restore_child) {
+      // 8 keeps 4 in the registry across DELETE. The next PUT must restore 2's downstream list.
+      put_topology_peer(root, 8, 4);
+      delete_topology_peer(root, 4);
+      CASE_EXPECT_TRUE(atapp::test_access::has_lost_topology(connector, 4));
+      put_topology_peer(root, 4, 2);
+      CASE_EXPECT_FALSE(atapp::test_access::has_lost_topology(connector, 4));
+    }
+    CASE_EXPECT_EQ(0, send_test_message(root, 4, "queued"));
+    CASE_EXPECT_EQ(1u, target->get_pending_message_count());
+    if (create_parent) {
+      // Both the queued child and its idle sibling must follow 2 before the next topology event.
+      put_topology_peer(root, 6, 2);
+      auto idle = root.mutable_endpoint(make_downstream_discovery(6));
+      CASE_EXPECT_TRUE(idle != nullptr && idle->get_pending_message_count() == 0);
+      CASE_EXPECT_EQ(3u, atapp::test_access::proxy_bus_id(connector, 6));
+      auto parent = root.mutable_endpoint(make_downstream_discovery(2));
+      CASE_EXPECT_TRUE(parent != nullptr && parent->has_connection_handle());
+      if (parent == nullptr) return;
+      CASE_EXPECT_EQ(0u, parent->get_pending_message_count());
+      CASE_EXPECT_EQ(3u, atapp::test_access::proxy_bus_id(connector, 2));
+      CASE_EXPECT_EQ(2u, atapp::test_access::proxy_bus_id(connector, 4));
+      CASE_EXPECT_EQ(2u, atapp::test_access::proxy_bus_id(connector, 6));
+      CASE_EXPECT_EQ(2u, atapp::test_access::handle_info(connector, 2).proxy_for_count);
+      CASE_EXPECT_EQ(1u, atapp::test_access::handle_info(connector, 3).proxy_for_count);
+      CASE_EXPECT_EQ(1u, target->get_pending_message_count());
+      if (update == route_update::move_above_proxy_only_parent) {
+        root.remove_endpoint(2);
+        CASE_EXPECT_TRUE(root.get_endpoint(2) == nullptr);
+        CASE_EXPECT_TRUE(atapp::test_access::has_handle(connector, 2));
+      }
+    }
+    if (connect_grandparent) {
+      // 2 has no handle, so 7 cannot take over 4 when it connects.
+      auto ancestor = root.mutable_endpoint(make_downstream_discovery(7));
+      CASE_EXPECT_TRUE(ancestor != nullptr && ancestor->has_connection_handle());
+      CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 2));
+      CASE_EXPECT_EQ(3u, atapp::test_access::proxy_bus_id(connector, 7));
+      CASE_EXPECT_EQ(3u, atapp::test_access::proxy_bus_id(connector, 4));
+    } else if (use_grandparent) {
+      CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 7));
+    }
+    if (move_above_grandparent) {
+      // 7 follows 9, but 4 still skips both. The PUT for 9 must reach both branches.
+      auto upper = root.mutable_endpoint(make_downstream_discovery(9));
+      CASE_EXPECT_TRUE(upper != nullptr && upper->has_connection_handle());
+      CASE_EXPECT_EQ(9u, atapp::test_access::proxy_bus_id(connector, 7));
+      CASE_EXPECT_EQ(3u, atapp::test_access::proxy_bus_id(connector, 4));
+      put_topology_peer(root, 9, 5);
+      CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, 7));
+    } else {
+      put_topology_peer(root, use_grandparent ? 7 : 2, 5);
+    }
+    if (create_parent) {
+      CASE_EXPECT_EQ(5u, atapp::test_access::proxy_bus_id(connector, 2));
+      CASE_EXPECT_EQ(2u, atapp::test_access::proxy_bus_id(connector, 4));
+    } else {
+      CASE_EXPECT_EQ(5u, atapp::test_access::proxy_bus_id(connector, 4));
+    }
+    CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 3));
+    CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, 4));
+    if (!atapp::test_access::is_ready(connector, 4)) return;
+    atapp::test_access::set_sys_now(root.get_next_tick_time());
+    root.tick();
+    pump_apps_until([]() { return g_topo_test_ctx.received_message_count > 0; }, std::chrono::seconds(8), root, middle,
+                    leaf);
+    CASE_EXPECT_TRUE(g_topo_test_ctx.received_messages == std::vector<std::string>({"queued"}));
+    CASE_EXPECT_TRUE(g_topo_test_ctx.received_direct_source_ids == std::vector<atapp::app_id_t>({5}));
+    CASE_EXPECT_EQ(0u, target->get_pending_message_count());
+    CASE_EXPECT_EQ(0, g_topo_test_ctx.forward_response_count);
+    return;
+  }
   if (update == route_update::restore_same_parent || update == route_update::rebind_sibling ||
       update == route_update::restore_parent_first) {
     check_restored_route(root, middle, leaf, update);
@@ -2327,6 +2435,109 @@ CASE_TEST(atapp_topology_change, compressed_proxy_disconnect_preserves_deleted_t
 
 CASE_TEST(atapp_topology_change, compressed_proxy_move_with_old_hop_online) {
   check_new_proxy_route(route_update::compressed_route_pending);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_wakes_existing_queue) {
+  check_new_proxy_route(route_update::compressed_route_queued);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_rebinds_children_when_parent_connects) {
+  check_new_proxy_route(route_update::compressed_route_parent_created);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_grandparent_move_wakes_existing_queue) {
+  check_new_proxy_route(route_update::compressed_route_grandparent_moved);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_wakes_leaf_below_idle_parent) {
+  check_new_proxy_route(route_update::move_above_idle_parent);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_wakes_leaf_below_proxy_only_parent) {
+  check_new_proxy_route(route_update::move_above_proxy_only_parent);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_wakes_leaf_skipping_connected_grandparent) {
+  check_new_proxy_route(route_update::move_connected_grandparent);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_reaches_leaf_beyond_connected_grandparent) {
+  check_new_proxy_route(route_update::move_above_connected_grandparent);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_follows_restored_child_with_descendants) {
+  check_new_proxy_route(route_update::restore_child_with_descendants);
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_rebinds_unready_idle_leaf) {
+  atapp::app root;
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto connector = root.get_atbus_connector();
+  put_topology_peer(root, 2, root.get_app_id());
+  put_topology_peer(root, 5, root.get_app_id());
+  put_topology_peer(root, 3, 2);
+  put_topology_peer(root, 4, 3);
+  auto leaf = root.mutable_endpoint(make_downstream_discovery(4));
+  CASE_EXPECT_TRUE(leaf != nullptr && leaf->has_connection_handle());
+  if (leaf == nullptr) return;
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(connector, 4));
+  CASE_EXPECT_EQ(2u, atapp::test_access::proxy_bus_id(connector, 4));
+
+  // 4 is still waiting for a connection. It should follow 3 without waiting for the first send.
+  put_topology_peer(root, 3, 5);
+  CASE_EXPECT_EQ(0u, leaf->get_pending_message_count());
+  CASE_EXPECT_EQ(5u, atapp::test_access::proxy_bus_id(connector, 4));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 2));
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(connector, 4));
+  const auto proxy = atapp::test_access::handle_info(connector, 5);
+  CASE_EXPECT_FALSE(proxy.timer_handle.expired());
+
+  // Repeated notifications for the skipped peer and the actual proxy must preserve the current retry.
+  put_topology_peer(root, 3, 5);
+  put_topology_peer(root, 5, root.get_app_id());
+  CASE_EXPECT_EQ(5u, atapp::test_access::proxy_bus_id(connector, 4));
+  CASE_EXPECT_FALSE(proxy.timer_handle.expired());
+  CASE_EXPECT_EQ(proxy.reconnect_retry_times, atapp::test_access::handle_info(connector, 5).reconnect_retry_times);
+  root.remove_endpoint(4);
+  CASE_EXPECT_TRUE(proxy.timer_handle.expired());
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 5));
+}
+
+CASE_TEST(atapp_topology_change, compressed_proxy_move_restarts_on_new_path) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  const bool initialized = init_passive_root(root);
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto connector = root.get_atbus_connector();
+  put_topology_peer(root, 2, root.get_app_id());
+  put_topology_peer(root, 5, root.get_app_id());
+  put_topology_peer(root, 3, 2);
+  put_topology_peer(root, 4, 3);
+  auto target = root.mutable_endpoint(make_downstream_discovery(4));
+  CASE_EXPECT_TRUE(target != nullptr);
+  if (target == nullptr) return;
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 3));
+  CASE_EXPECT_EQ(2u, atapp::test_access::proxy_bus_id(connector, 4));
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "old"));
+  if (!exhaust_proxy_retries(root, 2)) return;
+
+  // Neither proxy is connected. A new enqueue must restart on 5 even without a PUT for 4.
+  put_topology_peer(root, 3, 5);
+  CASE_EXPECT_TRUE(atapp::test_access::handle_info(connector, 4).timer_handle.expired());
+  CASE_EXPECT_TRUE(atapp::test_access::handle_info(connector, 5).timer_handle.expired());
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "new"));
+  CASE_EXPECT_EQ(5u, atapp::test_access::proxy_bus_id(connector, 4));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 2));
+  const auto proxy = atapp::test_access::handle_info(connector, 5);
+  CASE_EXPECT_TRUE(proxy.exists && !proxy.timer_handle.expired());
+  CASE_EXPECT_EQ(1u, proxy.reconnect_retry_times);
+  CASE_EXPECT_FALSE(atapp::test_access::handle_info(connector, 4).timer_handle.expired());
+  CASE_EXPECT_EQ(2u, target->get_pending_message_count());
+  root.remove_endpoint(4);
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 5));
 }
 
 CASE_TEST(atapp_topology_change, proxy_recovery_wakes_leaf_through_ready_intermediate) {

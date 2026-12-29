@@ -1961,8 +1961,9 @@ LIBATAPP_MACRO_API void app::pack(atapp::protocol::atapp_topology_info &out) con
   out.set_identity(get_app_identity());
   out.set_version(get_app_version());
 
-  if (bus_node_ && bus_node_->get_upstream_endpoint() != nullptr) {
-    out.set_upstream_id(bus_node_->get_upstream_endpoint()->get_id());
+  const auto *upstream = bus_node_ ? bus_node_->get_upstream_endpoint() : nullptr;
+  if (upstream != nullptr) {
+    out.set_upstream_id(upstream->get_id());
   }
 
   if (conf_.origin.bus().topology().has_data()) {
@@ -2188,9 +2189,11 @@ LIBATAPP_MACRO_API int32_t app::send_message(uint64_t target_node_id, int32_t ty
       break;
     }
 
-    if (!cache->has_connection_handle() && cache->get_discovery()) {
+    if (!cache->has_connection_handle()) {
       auto discovery = cache->get_discovery();
-      return send_message(discovery, type, data, msg_sequence, metadata);
+      if (discovery != nullptr) {
+        return send_message(discovery, type, data, msg_sequence, metadata);
+      }
     }
 
     int32_t ret = 0;
@@ -2255,9 +2258,11 @@ LIBATAPP_MACRO_API int32_t app::send_message(const std::string &target_node_name
       break;
     }
 
-    if (!cache->has_connection_handle() && cache->get_discovery()) {
+    if (!cache->has_connection_handle()) {
       auto discovery = cache->get_discovery();
-      return send_message(discovery, type, data, msg_sequence, metadata);
+      if (discovery != nullptr) {
+        return send_message(discovery, type, data, msg_sequence, metadata);
+      }
     }
 
     int32_t ret = 0;
@@ -3452,7 +3457,7 @@ void app::check_endpoint_leaks() {
         ++iter;
         continue;
       }
-      // 日志和释放回调都可能修改索引，不能跨回调使用迭代器。
+      // 释放端点或句柄可能修改索引，先保存下一项的键。
       auto next = std::next(iter);
       const bool last = next == index.end();
       if (!last) {
@@ -3497,7 +3502,7 @@ void app::check_endpoint_leaks() {
 
   if (scan.phase == endpoint_check_t::kHandles) {
     auto check = [&](const auto &handle) { return atbus_connector_->check_handle_leak(handle, scan.odd); };
-    auto release = [&](const auto &handle) { atbus_connector_->repair_or_release_handle(handle, scan.odd); };
+    auto release = [&](const auto &handle) { atbus_connector_->release_leaked_handle(handle); };
     if (atbus_connector_ && !scan_index(atbus_connector_->handles_, scan.id, check, release)) {
       return;
     }
@@ -3518,7 +3523,7 @@ void app::check_endpoint_leaks() {
       endpoint_waker_.erase(iter);
       FWLOGWARNING("atapp {:#x} release orphan endpoint waker {} at {:%F %T}", get_app_id(),
                    reinterpret_cast<const void *>(scan.waker.second), scan.waker.first);
-      // 日志回调可能删除或重新安排下一条唤醒。
+      // 从已处理的键之后继续，跳过期间被取消的唤醒。
       iter = endpoint_waker_.upper_bound(scan.waker);
     } else {
       record.suspect = orphan;

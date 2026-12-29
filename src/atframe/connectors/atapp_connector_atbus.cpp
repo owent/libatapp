@@ -7,6 +7,7 @@
 #include <string/string_format.h>
 #include <algorithm>
 #include <gsl/util>
+#include <vector>
 #include "detail/libatbus_config.h"
 
 #ifdef ATBUS_MACRO_AUDP_V1
@@ -271,6 +272,10 @@ LIBATAPP_MACRO_API int32_t atapp_connector_atbus::on_start_connect(const etcd_di
   }
 
   int32_t ret = try_connect_to(discovery, handle, true);
+  if (ret == EN_ATAPP_ERR_SUCCESS && handle != nullptr && !handle->is_closing()) {
+    // 先让新句柄接入自己的上游，再换绑直属下游，避免提前释放两者共用的旧代理。
+    refresh_indirect_downstream(handle->get_private_data_u64(), true);
+  }
   last_connect_bus_id_ = discovery.get_discovery_info().id();
   last_connect_handle_ = handle;
   last_connect_result_ = ret;
@@ -333,17 +338,15 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_receive_forward_response(
   handle_map_t::iterator iter = handles_.find(app_id);
   if (iter != handles_.end() && iter->second) {
     iter->second->touch();
+    auto *app_handle = iter->second->app_handle.get();
+    if (app_handle != nullptr && app_handle->get_endpoint() != nullptr) {
+      atapp_connector_impl::on_receive_forward_response(direct_source_id, app_handle, type, msg_sequence, error_code,
+                                                        data, metadata);
+      return;
+    }
   }
 
   // 纯代理没有业务端点，迟到的响应仍需保留总线返回的 app_id。
-  auto *app_handle = iter != handles_.end() && iter->second ? iter->second->app_handle.get() : nullptr;
-  if (app_handle != nullptr && app_handle->get_endpoint() != nullptr) {
-    atapp_connector_impl::on_receive_forward_response(direct_source_id, app_handle, type, msg_sequence, error_code,
-                                                      data, metadata);
-    return;
-  }
-
-  // notify app
   app::message_t msg;
   msg.data = data;
   msg.metadata = metadata;
@@ -404,7 +407,9 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::update_topology_peer(atbus::bus_i
   last_connect_bus_id_ = 0;
   last_connect_handle_.reset();
 
-  // 拓扑关系刷新
+  // 当前节点即使已有句柄，也可能被跨级代理跳过。先更新自身，再检查未收到 PUT 的下游。
+  auto refresh_downstream =
+      gsl::finally([this, target_bus_id]() { refresh_indirect_downstream(target_bus_id, false); });
   handle_map_t::iterator iter = handles_.find(target_bus_id);
   if (iter == handles_.end()) {
     return;
@@ -442,14 +447,107 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::update_topology_peer(atbus::bus_i
   }
 }
 
+bool atapp_connector_atbus::is_proxy_ready(atbus::bus_id_t proxy_bus_id) const noexcept {
+  auto iter = handles_.find(proxy_bus_id);
+  return iter != handles_.end() && iter->second != nullptr &&
+         check_flag(iter->second->flags, atbus_connection_handle_flags_t::kReady) &&
+         !check_flag(iter->second->flags, atbus_connection_handle_flags_t::kReconnectSuspended);
+}
+
+void atapp_connector_atbus::refresh_indirect_downstream(atbus::bus_id_t upstream_id, bool rebind_children) {
+  if (handles_.empty() || get_owner()->is_closing()) {
+    return;
+  }
+  auto peer = get_owner()->get_topology_peer(upstream_id);
+  if (!peer) {
+    return;
+  }
+
+  // 新句柄只接管直属下游。PUT 时，已就绪或已由当前节点代理的句柄无需换绑。
+  auto needs_refresh = [upstream_id, rebind_children](const atbus_connection_handle_data &handle) {
+    if (!handle.can_refresh_indirect_proxy()) {
+      return false;
+    }
+    if (rebind_children) {
+      return handle.topology_upstream_bus_id == upstream_id;
+    }
+    return handle.proxy_bus_id != upstream_id && !check_flag(handle.flags, atbus_connection_handle_flags_t::kReady);
+  };
+
+  std::vector<atbus::topology_peer::ptr_t> pending_peers;
+  std::vector<atbus_connection_handle_ptr_t> downstream;
+  atbus::bus_id_t shared_hop_id = 0;
+  bool check_shared_hop = !rebind_children;
+  for (;;) {
+    size_t downstream_size = 0;
+    peer->foreach_downstream([&downstream_size](const atbus::topology_peer::ptr_t &child) {
+      ++downstream_size;
+      return true;
+    });
+    pending_peers.reserve(downstream_size);
+    downstream.reserve(downstream_size);
+    peer->foreach_downstream([&](const atbus::topology_peer::ptr_t &child) {
+      // 拓扑下游可能绕过这个句柄，仍需检查这些分支。
+      if (!rebind_children) {
+        pending_peers.push_back(child);
+      }
+      auto iter = handles_.find(child->get_bus_id());
+      if (iter == handles_.end() || !iter->second || iter->second->topology_upstream_bus_id != peer->get_bus_id() ||
+          !needs_refresh(*iter->second)) {
+        return true;
+      }
+
+      // 间接下游和它的非直连后代共用同一个拓扑首跳。找到首个候选时才查询一次。
+      if (check_shared_hop) {
+        check_shared_hop = false;
+        atbus::topology_peer::ptr_t first_hop;
+        if (get_owner()->get_topology_relation(upstream_id, &first_hop) ==
+                atbus::topology_relation_type::kTransitiveDownstream &&
+            first_hop) {
+          shared_hop_id = first_hop->get_bus_id();
+        }
+      }
+      // 代理管理由变化或者直连则需要刷新路由
+      if (iter->second->proxy_bus_id != shared_hop_id ||
+          check_atbus_endpoint_available(get_owner()->get_bus_node(), child->get_bus_id())) {
+        downstream.push_back(iter->second);
+      }
+      return true;
+    });
+    if (pending_peers.empty()) {
+      break;
+    }
+    peer = std::move(pending_peers.back());
+    pending_peers.pop_back();
+  }
+
+  // 换绑可能断开旧代理并同步更新其他候选。结束拓扑遍历后，再按当前绑定和就绪状态处理。
+  for (const auto &handle : downstream) {
+    if (!needs_refresh(*handle)) {
+      continue;
+    }
+    if (rebind_children) {
+      refresh_proxy_route(handle, false);
+      continue;
+    }
+    if (is_proxy_ready(handle->proxy_bus_id)) {
+      continue;
+    }
+    const auto next_hop = get_available_next_hop(get_owner()->get_bus_node(), handle->current_bus_id);
+    // 暂停期间只恢复已有可用路由的分支。没有可用下一跳时等新消息入队再重启。
+    if (next_hop != handle->proxy_bus_id &&
+        (next_hop != 0 || !check_flag(handle->flags, atbus_connection_handle_flags_t::kReconnectSuspended))) {
+      refresh_proxy_route(handle, false);
+    }
+  }
+}
+
 // 只根据已有拓扑重算连接路径。返回 false 表示新上游被拒绝，原代理链未切换。
 bool atapp_connector_atbus::refresh_proxy_route(const atbus_connection_handle_ptr_t &handle, bool upstream_changed) {
   const auto target_bus_id = handle->current_bus_id;
   const auto target_upstream_id = handle->topology_upstream_bus_id;
-  auto upstream_iter = target_upstream_id == 0 ||
-                               // 这里是个trick，handle->proxy_bus_id ==
-                               // target_upstream_id避免掉不必要的handles_.find，下面会keep_proxy然后快速结束
-                               handle->proxy_bus_id == target_upstream_id
+  // 已绑定直属上游时直接保留原链路，无需再查句柄。
+  auto upstream_iter = target_upstream_id == 0 || handle->proxy_bus_id == target_upstream_id
                            ? handles_.end()
                            : handles_.find(target_upstream_id);
   if (handle->proxy_bus_id != 0) {
@@ -513,9 +611,12 @@ bool atapp_connector_atbus::refresh_proxy_route(const atbus_connection_handle_pt
     return true;
   }
   auto discovery_info = get_owner()->get_discovery_node_by_id(target_bus_id);
-  if (!discovery_info && handle->app_handle && handle->app_handle->get_endpoint() != nullptr) {
+  if (!discovery_info && handle->app_handle != nullptr) {
     // 直接传入 send_message 的 discovery 不一定在全局服务发现中。
-    discovery_info = handle->app_handle->get_endpoint()->get_discovery();
+    auto *endpoint = handle->app_handle->get_endpoint();
+    if (endpoint != nullptr) {
+      discovery_info = endpoint->get_discovery();
+    }
   }
   if (!discovery_info) {
     set_handle_waiting_discovery(handle);
@@ -703,9 +804,15 @@ bool atapp_connector_atbus::check_handle_leak(const atbus_connection_handle_ptr_
   if (ep) {
     ep->flags_ &= ~atapp_endpoint::kCheckHandle;
   }
-  // 拓扑超时独立于就绪和下游状态。补定时器可能触发日志回调，交给巡检保存游标后处理。
-  if (check_flag(handle->flags, flag_t::kLostTopology) && handle->timer_handle.expired()) {
-    return true;
+  // 补定时器不会修改句柄索引，按原期限就地修复。
+  const bool has_timer = !handle->timer_handle.expired();
+  if (!has_timer && check_flag(handle->flags, flag_t::kLostTopology)) {
+    auto timeout = handle->lost_topology_timeout;
+    if (handle->reconnect_next_timepoint != std::chrono::system_clock::from_time_t(0)) {
+      timeout = (std::min)(timeout, handle->reconnect_next_timepoint);
+    }
+    update_timer(handle, timeout);
+    return false;
   }
   if (!handle->proxy_for_bus_id.empty() || (ep && (ep->is_busy() || ep->get_pending_message_count() != 0))) {
     return false;
@@ -717,7 +824,7 @@ bool atapp_connector_atbus::check_handle_leak(const atbus_connection_handle_ptr_
       ep && ep->get_id() == id && !get_owner()->get_topology_peer(id) && !get_owner()->get_discovery_node_by_id(id);
   if (unregistered) {
     handle->flags |= static_cast<uint32_t>(flag_t::kCheckUnregistered);
-  } else if (!handle->timer_handle.expired()) {
+  } else if (has_timer) {
     if (need_timer(handle)) {
       return false;
     }
@@ -738,18 +845,8 @@ bool atapp_connector_atbus::check_handle_leak(const atbus_connection_handle_ptr_
   return marked && (was_unregistered == unregistered);
 }
 
-void atapp_connector_atbus::repair_or_release_handle(atbus_connection_handle_ptr_t handle, bool odd) {
+void atapp_connector_atbus::release_leaked_handle(atbus_connection_handle_ptr_t handle) {
   using flag_t = atbus_connection_handle_flags_t;
-  if (check_flag(handle->flags, flag_t::kLostTopology) && handle->timer_handle.expired()) {
-    auto timeout = handle->lost_topology_timeout;
-    if (handle->reconnect_next_timepoint != std::chrono::system_clock::from_time_t(0)) {
-      timeout = (std::min)(timeout, handle->reconnect_next_timepoint);
-    }
-    update_timer(handle, timeout);
-    return;
-  }
-
-  const auto current = odd ? flag_t::kCheckOdd : flag_t::kCheckEven;
   const auto id = handle->current_bus_id;
   const bool unregistered = check_flag(handle->flags, flag_t::kCheckUnregistered);
   const bool timer = !handle->timer_handle.expired();
@@ -758,28 +855,21 @@ void atapp_connector_atbus::repair_or_release_handle(atbus_connection_handle_ptr
                get_owner()->get_app_id(), unregistered ? "endpoint" : (timer ? "timer" : "handle"), id,
                ep ? ep->get_name() : "", handle->flags, handle->reconnect_retry_times, handle->pending_timer_timeout,
                handle->proxy_bus_id);
-  // 日志回调也可能访问、换绑或移除目标。
-  auto iter = handles_.find(id);
-  auto *bound = handle->app_handle ? handle->app_handle->get_endpoint() : nullptr;
-  if (iter == handles_.end() || iter->second != handle || !check_flag(handle->flags, current) || bound != ep ||
-      (bound && (bound->flags_ & atapp_endpoint::kCheckHandle) == 0)) {
+  if (!check_flag(handle->flags, flag_t::kCheckMask) ||
+      (ep != nullptr && (ep->flags_ & atapp_endpoint::kCheckHandle) == 0)) {
     return;
   }
-  if (unregistered && bound) {
-    if (get_owner()->get_topology_peer(id) || get_owner()->get_discovery_node_by_id(id)) {
-      handle->touch();
-      return;
-    }
+  if (unregistered && ep != nullptr) {
     // 同一端点还可能绑定其他连接器，只移除本次确认失效的连接。
-    if (bound->refer_connections_.size() == 1) {
-      get_owner()->remove_endpoint(bound->watcher_.lock());
+    if (ep->refer_connections_.size() == 1) {
+      get_owner()->remove_endpoint(ep->watcher_.lock());
     } else {
-      remove_connection_handle(iter);
+      remove_connection_handle(handle);
     }
   } else if (timer) {
     remove_timer(handle);
   } else {
-    remove_connection_handle(iter);
+    remove_connection_handle(handle);
   }
 }
 
@@ -872,22 +962,23 @@ void atapp_connector_atbus::stop_reconnect(atbus_connection_handle_ptr_t handle)
 }
 
 LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp_endpoint &endpoint) {
-  auto iter = handles_.find(endpoint.get_id());
-  if (iter == handles_.end() || !iter->second || !iter->second->app_handle ||
-      iter->second->app_handle->get_endpoint() != &endpoint) {
+  auto find_handle = [this](atbus::bus_id_t id) -> atbus_connection_handle_ptr_t {
+    auto iter = handles_.find(id);
+    return iter == handles_.end() ? nullptr : iter->second;
+  };
+  auto target = find_handle(endpoint.get_id());
+  if (target == nullptr || target->app_handle == nullptr || target->app_handle->get_endpoint() != &endpoint) {
     return;
   }
 
   if (0 == endpoint.get_pending_message_count()) {
-    auto target = iter->second;
     release_idle_proxy(target);
     return;
   }
-  if (get_owner()->is_closing() || check_flag(iter->second->flags, atbus_connection_handle_flags_t::kReady)) {
+  if (get_owner()->is_closing() || check_flag(target->flags, atbus_connection_handle_flags_t::kReady)) {
     return;
   }
 
-  auto target = iter->second;
   // 跨级代理可能跳过已迁移的上游。旧代理仍在线时，首次入队就要重查转发路径。
   if (target->can_refresh_indirect_proxy() &&
       !check_flag(target->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
@@ -898,12 +989,22 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
   // 新消息只恢复这条路径上已暂停的重连，不打断正在退避的共享代理。
   atbus_connection_handle_ptr_t restart;
   atbus::bus_id_t ready_bus_id = 0;
-  for (; iter != handles_.end() && iter->second; iter = handles_.find(iter->second->proxy_bus_id)) {
-    auto &hop = *iter->second;
+  for (auto current = target; current != nullptr; current = find_handle(current->proxy_bus_id)) {
+    auto &hop = *current;
     const bool suspended = check_flag(hop.flags, atbus_connection_handle_flags_t::kReconnectSuspended);
     if (suspended && !restart) {
-      // 总线路由和代理链可能异步更新。恢复时只查询一次目标消息实际使用的下一跳。
+      // 总线路由和代理链可能异步更新，按目标消息实际使用的下一跳恢复。
       ready_bus_id = get_available_next_hop(get_owner()->get_bus_node(), endpoint.get_id());
+      // 没有可用下一跳时也可能已经换了上游，重启前先按当前拓扑选择代理。
+      if (current == target && target->can_refresh_indirect_proxy() && ready_bus_id != target->proxy_bus_id &&
+          !is_proxy_ready(target->proxy_bus_id)) {
+        refresh_proxy_route(target, false);
+        // 换绑可能已唤醒队列或关闭连接。仍暂停时沿新的代理链重启。
+        if (target->app_handle == nullptr || target->app_handle->get_endpoint() != &endpoint ||
+            !check_flag(target->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
+          return;
+        }
+      }
       // 直连目标仍需重拨，不能仅因总线可经上游转发就改走代理。
       if (0 == target->proxy_bus_id && ready_bus_id != target->current_bus_id) {
         ready_bus_id = 0;
@@ -911,7 +1012,7 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
     }
     if (0 != ready_bus_id) {
       if (hop.current_bus_id == ready_bus_id) {
-        set_handle_ready(iter->second);
+        set_handle_ready(current);
         // 已就绪的代理不会再次向下传播，直接唤醒它下面暂停的分支。
         if (restart && !check_flag(restart->flags, atbus_connection_handle_flags_t::kReady)) {
           set_handle_ready(restart);
@@ -922,12 +1023,11 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
         // 保留仍与拓扑一致的暂停链路，后续上游换绑时才能收到对应的更新。
         auto peer = get_owner()->get_bus_node()->get_topology_registry()->get_peer(target->current_bus_id);
         while (peer && peer->get_upstream() && peer->get_upstream()->get_bus_id() == target->proxy_bus_id) {
-          auto parent = handles_.find(target->proxy_bus_id);
-          if (parent == handles_.end() || !parent->second ||
-              !check_flag(parent->second->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
+          auto parent = find_handle(target->proxy_bus_id);
+          if (parent == nullptr || !check_flag(parent->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
             break;
           }
-          target = parent->second;
+          target = parent;
           peer = peer->get_upstream();
         }
         auto proxy = mutable_connection_handle(ready_bus_id, nullptr);
@@ -938,15 +1038,15 @@ LIBATAPP_MACRO_API void atapp_connector_atbus::on_pending_messages_changed(atapp
         return;
       }
       if (suspended) {
-        restart = iter->second;
+        restart = current;
       }
       continue;
     }
     if (suspended) {
-      restart = iter->second;
+      restart = current;
       set_flag(hop.flags, atbus_connection_handle_flags_t::kReconnectSuspended, false);
       hop.reconnect_retry_times = 0;
-      if (!setup_reconnect_timer(iter, hop.lost_topology_timeout)) {
+      if (!setup_reconnect_timer(restart, hop.lost_topology_timeout)) {
         return;
       }
     } else if (hop.reconnect_retry_times > 0) {
@@ -1006,11 +1106,6 @@ int atapp_connector_atbus::on_remove_endpoint(const atbus::node &, atbus::endpoi
   const bool schedule_on_unready = handle->reconnect_next_timepoint == std::chrono::system_clock::from_time_t(0);
   if (0 == handle->proxy_bus_id || get_available_next_hop(get_owner()->get_bus_node(), ep_bus_id) == 0) {
     set_handle_unready(handle, true);
-    // 下游换绑可能回收旧代理，也可能创建新句柄并使迭代器失效。
-    iter = handles_.find(ep_bus_id);
-    if (iter == handles_.end() || iter->second != handle) {
-      return res;
-    }
   }
 
   do {
@@ -1027,6 +1122,11 @@ int atapp_connector_atbus::on_remove_endpoint(const atbus::node &, atbus::endpoi
       break;
     }
 
+    // 下游换绑可能回收旧代理，重拨前确认仍是原句柄。
+    iter = handles_.find(ep_bus_id);
+    if (iter == handles_.end() || iter->second != handle) {
+      break;
+    }
     FWLOGDEBUG("atbus node {:#x} on remove endpoint for {:#x} and try to reconnect immediately",
                get_owner()->get_app_id(), handle->current_bus_id);
     // 首次unready时schedule_on_unready为true，传入 try_direct_reconnect -> try_connect_to ->
@@ -1036,11 +1136,7 @@ int atapp_connector_atbus::on_remove_endpoint(const atbus::node &, atbus::endpoi
       // 直连不允许，移除handle
       FWLOGWARNING("atbus node {:#x} remove connection handle for {:#x} due to topology deny",
                    get_owner()->get_app_id(), ep_bus_id);
-      // 迭代器可能失效，重新获取
-      iter = handles_.find(ep_bus_id);
-      if (iter != handles_.end() && iter->second == handle) {
-        remove_connection_handle(iter);
-      }
+      remove_connection_handle(handle);
       return res;
     }
   } while (false);
@@ -1052,7 +1148,7 @@ void atapp_connector_atbus::on_invalid_connection(const atbus::node & /*n*/, con
                                                   int /*res*/) {}
 
 void atapp_connector_atbus::on_new_connection(const atbus::node &n, const atbus::connection *conn) {
-  if (conn->is_connected() && conn->get_binding() != nullptr) {
+  if (conn->is_connected()) {
     on_update_endpoint(n, conn->get_binding(), 0);
   }
 }
@@ -1100,10 +1196,9 @@ void atapp_connector_atbus::set_handle_waiting_discovery(const atbus_connection_
   }
   handle->touch();
 
-  atbus::topology_relation_type topology_relation = atbus::topology_relation_type::kInvalid;
-  if (get_owner()->get_bus_node()) {
-    topology_relation = get_owner()->get_bus_node()->get_topology_relation(handle->current_bus_id, nullptr);
-  }
+  const auto &node = get_owner()->get_bus_node();
+  const auto topology_relation = node != nullptr ? node->get_topology_relation(handle->current_bus_id, nullptr)
+                                                 : atbus::topology_relation_type::kInvalid;
   switch (topology_relation) {
     // 上游节点由atbus层自动重连，不需要等待服务发现数据
     case atbus::topology_relation_type::kImmediateUpstream:
@@ -1123,7 +1218,7 @@ void atapp_connector_atbus::set_handle_waiting_discovery(const atbus_connection_
   }
 
   // 如果当前已有连接且连接可用，则不需要等待服务发现重连
-  if (check_atbus_endpoint_available(get_owner()->get_bus_node(), handle->current_bus_id)) {
+  if (check_atbus_endpoint_available(node, handle->current_bus_id)) {
     return;
   }
 
@@ -1318,23 +1413,15 @@ void atapp_connector_atbus::update_timer(const atbus_connection_handle_ptr_t &ha
                    h->reconnect_retry_times);
 
         const auto sys_now = app::get_sys_now();
-        auto topology_expired = [&]() {
-          return check_flag(h->flags, atbus_connection_handle_flags_t::kLostTopology) &&
-                 sys_now >= h->lost_topology_timeout;
-        };
-        if (topology_expired()) {
+        const auto deadline = h->lost_topology_timeout;
+        if (check_flag(h->flags, atbus_connection_handle_flags_t::kLostTopology) && sys_now >= deadline) {
           FWLOGWARNING("atbus node {:#x} remove connection handle to bus id {:#x} for lost topology timeout",
                        self->get_owner()->get_app_id(), h->current_bus_id);
-        }
-
-        // 日志回调可能替换句柄或恢复拓扑。拓扑恢复后仍要处理同一定时器上的重连。
-        auto iter = self->handles_.find(h->current_bus_id);
-        if (iter == self->handles_.end() || iter->second != h) {
-          return;
-        }
-        if (topology_expired()) {
-          self->remove_connection_handle(iter);
-          return;
+          // PUT 会撤销旧期限，仍需处理同一定时器上的重连。
+          if (h->lost_topology_timeout == deadline) {
+            self->remove_connection_handle(h);
+            return;
+          }
         }
         auto next_timer_timeout = h->lost_topology_timeout;
 
@@ -1348,18 +1435,17 @@ void atapp_connector_atbus::update_timer(const atbus_connection_handle_ptr_t &ha
         }
 
         // 重连时间未到则继续等待
-        bool need_reconnect = iter->second->reconnect_next_timepoint <= sys_now;
-        if (!need_reconnect) {
+        if (h->reconnect_next_timepoint > sys_now) {
           if (next_timer_timeout == std::chrono::system_clock::from_time_t(0) ||
-              next_timer_timeout > iter->second->reconnect_next_timepoint) {
-            next_timer_timeout = iter->second->reconnect_next_timepoint;
+              next_timer_timeout > h->reconnect_next_timepoint) {
+            next_timer_timeout = h->reconnect_next_timepoint;
           }
 
           self->update_timer(h, next_timer_timeout);
           return;
         }
 
-        if (!self->setup_reconnect_timer(iter, next_timer_timeout)) {
+        if (!self->setup_reconnect_timer(h, next_timer_timeout)) {
           return;
         }
         self->try_direct_reconnect(h, true);
@@ -1402,43 +1488,24 @@ void atapp_connector_atbus::remove_timer(const atbus_connection_handle_ptr_t &ha
 void atapp_connector_atbus::ensure_reconnect_timer(const atbus_connection_handle_ptr_t &handle) {
   // 首次等待和发送失败都可能没有后续断链通知。已有退避由原定时器推进。
   if (handle->reconnect_next_timepoint != std::chrono::system_clock::from_time_t(0) ||
-      check_flag(handle->flags, atbus_connection_handle_flags_t::kReady) ||
-      check_flag(handle->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
+      check_flag(handle->flags, atbus_connection_handle_flags_t::kReady)) {
     return;
   }
-  auto iter = handles_.find(handle->current_bus_id);
-  if (iter != handles_.end() && iter->second == handle) {
-    setup_reconnect_timer(iter, handle->lost_topology_timeout);
-  }
+  setup_reconnect_timer(handle, handle->lost_topology_timeout);
 }
 
-bool atapp_connector_atbus::setup_reconnect_timer(const handle_map_t::iterator &iter,
+bool atapp_connector_atbus::setup_reconnect_timer(atbus_connection_handle_ptr_t handle,
                                                   std::chrono::system_clock::time_point previous_timeout) {
-  if (iter == handles_.end() || get_owner()->is_closing()) {
-    return false;
-  }
-
-  if (!iter->second) {
-    remove_connection_handle(iter);
-    return false;
-  }
-
-  auto handle = iter->second;
-  if (check_flag(handle->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
+  if (get_owner()->is_closing() || check_flag(handle->flags, atbus_connection_handle_flags_t::kReconnectSuspended)) {
     return false;
   }
   const auto &conf = get_owner()->get_origin_configure().bus();
   // 停止主动重连。已有队列等待总线恢复、新消息触发重拨或消息超时。
-  auto exhausted = [&]() {
-    const auto limit = get_owner()->get_origin_configure().bus().reconnect_max_try_times();
-    return limit > 0 && handle->reconnect_retry_times >= limit;
-  };
-  if (exhausted()) {
+  const auto limit = conf.reconnect_max_try_times();
+  if (limit > 0 && handle->reconnect_retry_times >= limit) {
     FWLOGWARNING("atbus node {:#x} reconnect to bus id {:#x} exceeded max try times {}, stop reconnecting",
-                 get_owner()->get_app_id(), iter->first, conf.reconnect_max_try_times());
-    auto current = handles_.find(handle->current_bus_id);
-    if (current != handles_.end() && current->second == handle &&
-        !check_flag(handle->flags, atbus_connection_handle_flags_t::kReady) && exhausted()) {
+                 get_owner()->get_app_id(), handle->current_bus_id, limit);
+    if (!check_flag(handle->flags, atbus_connection_handle_flags_t::kReady)) {
       stop_reconnect(handle);
     }
     return false;
@@ -1628,7 +1695,8 @@ int32_t atapp_connector_atbus::on_start_connect_to_connected_endpoint(const etcd
   }
 
   // 直接上游总是允许
-  if (node->get_upstream_endpoint() != nullptr && node->get_upstream_endpoint()->get_id() == atbus_id) {
+  const auto *upstream = node->get_upstream_endpoint();
+  if (upstream != nullptr && upstream->get_id() == atbus_id) {
     auto conn_handle = mutable_connection_handle(atbus_id, handle);
     if (check_atbus_endpoint_available(node, atbus_id)) {
       FWLOGDEBUG("atbus node {:#x} connect to {:#x} and set handle ready, because it's direct upstream",
@@ -1845,7 +1913,7 @@ int32_t atapp_connector_atbus::on_start_connect_to_same_or_other_upstream_peer(
     }
 
     // 否则发起直连,设置重连定时器
-    if (!setup_reconnect_timer(handles_.find(connect_to_proxy_bus_id), std::chrono::system_clock::from_time_t(0))) {
+    if (!setup_reconnect_timer(proxy_conn_handle, std::chrono::system_clock::from_time_t(0))) {
       return EN_ATAPP_ERR_SUCCESS;
     }
   } else if (scheduled_handle != proxy_conn_handle.get()) {
@@ -1962,8 +2030,8 @@ int32_t atapp_connector_atbus::on_start_connect_to_proxy_by_upstream(const etcd_
     return EN_ATBUS_ERR_ATNODE_INVALID_ID;
   }
 
-  const uint64_t upstream_atbus_id =
-      node->get_upstream_endpoint() != nullptr ? node->get_upstream_endpoint()->get_id() : 0;
+  const auto *upstream = node->get_upstream_endpoint();
+  const uint64_t upstream_atbus_id = upstream != nullptr ? upstream->get_id() : 0;
   if (upstream_atbus_id == 0) {
     FWLOGERROR("atbus node {:#x} connect to {:#x} failed because no upstream", get_owner()->get_app_id(), atbus_id);
     return EN_ATAPP_ERR_NO_AVAILABLE_ADDRESS;
@@ -1988,6 +2056,14 @@ int32_t atapp_connector_atbus::on_start_connect_to_proxy_by_upstream(const etcd_
 
   // 物理连接由总线恢复，重试定时器只负责限制等待时间。
   return EN_ATAPP_ERR_SUCCESS;
+}
+
+void atapp_connector_atbus::remove_connection_handle(const atbus_connection_handle_ptr_t &handle) {
+  // 同一 ID 可能已经重建，只移除调用方持有的句柄。
+  auto iter = handles_.find(handle->current_bus_id);
+  if (iter != handles_.end() && iter->second == handle) {
+    remove_connection_handle(iter);
+  }
 }
 
 void atapp_connector_atbus::remove_connection_handle(const handle_map_t::iterator &iter) {

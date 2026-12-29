@@ -284,18 +284,20 @@ void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery
   discovery_applied_version_ = current_version;
   discovery_applied_inherited_labels_hash_ = current_inherited_labels_hash;
 
-  FWLOGINFO("update atapp endpoint {} with {}({})", reinterpret_cast<const void *>(this),
-            discovery->get_discovery_info().id(), discovery->get_discovery_info().name());
+  const auto &info = discovery->get_discovery_info();
+  FWLOGINFO("update atapp endpoint {} with {}({})", reinterpret_cast<const void *>(this), info.id(), info.name());
 
-  if (owner_->get_bus_node() && discovery->get_discovery_info().id() != 0) {
-    auto *bus_ep = owner_->get_bus_node()->get_endpoint(discovery->get_discovery_info().id());
+  const auto &node = owner_->get_bus_node();
+  if (node != nullptr && info.id() != 0) {
+    auto *bus_ep = node->get_endpoint(info.id());
     if (bus_ep != nullptr) {
       std::unordered_map<std::string, std::string> labels;
       std::vector<atbus::node::gateway_t> gateways;
-      const auto &metadata = discovery->get_discovery_info().metadata();
+      const auto &metadata = info.metadata();
+      const auto &inherited_labels = owner_->get_origin_configure().bus().inherited_labels();
       std::unordered_set<std::string> inherited_labels_set;
-      inherited_labels_set.reserve(static_cast<size_t>(owner_->get_origin_configure().bus().inherited_labels().size()));
-      for (const auto &label_k : owner_->get_origin_configure().bus().inherited_labels()) {
+      inherited_labels_set.reserve(static_cast<size_t>(inherited_labels.size()));
+      for (const auto &label_k : inherited_labels) {
         inherited_labels_set.insert(label_k);
         auto iter = metadata.labels().find(label_k);
         if (iter != metadata.labels().end() && !iter->second.empty()) {
@@ -303,8 +305,8 @@ void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery
         }
       }
 
-      gateways.reserve(static_cast<size_t>(discovery->get_discovery_info().gateways_size()));
-      for (const auto &gateway : discovery->get_discovery_info().gateways()) {
+      gateways.reserve(static_cast<size_t>(info.gateways_size()));
+      for (const auto &gateway : info.gateways()) {
         if (gateway.address().empty()) {
           continue;
         }
@@ -339,8 +341,8 @@ void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery
 
       if (gateways.empty()) {
         // 未配置 gateway 的对端注册时通告的是 listen 地址, 这里按同样的规则合成匹配条件
-        gateways.reserve(static_cast<size_t>(discovery->get_discovery_info().listen_size()));
-        for (const auto &listen_address : discovery->get_discovery_info().listen()) {
+        gateways.reserve(static_cast<size_t>(info.listen_size()));
+        for (const auto &listen_address : info.listen()) {
           if (listen_address.empty()) {
             continue;
           }
@@ -366,7 +368,7 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
                                                                 const atapp::protocol::atapp_metadata *metadata) {
   internal_accessor::touch(*this);
   // Closing
-  if ((flags_ & kClosing) != 0 || nullptr == owner_) {
+  if ((flags_ & kClosing) != 0) {
     trigger_on_receive_forward_response(get_ready_connection_handle(), type, msg_sequence, EN_ATBUS_ERR_CLOSING, data,
                                         metadata);
     return EN_ATBUS_ERR_CLOSING;
@@ -416,9 +418,10 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
 
   // Failed to add to pending
   int32_t failed_error_code = 0;
-  if (nullptr != owner_) {
-    uint64_t send_buffer_number = owner_->get_origin_configure().bus().send_buffer_number();
-    uint64_t send_buffer_size = owner_->get_origin_configure().bus().send_buffer_size();
+  {
+    const auto &bus = owner_->get_origin_configure().bus();
+    const auto send_buffer_number = bus.send_buffer_number();
+    const auto send_buffer_size = bus.send_buffer_size();
     if (send_buffer_number > 0 &&
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
         pending_message_count_ + 1 > send_buffer_number
@@ -549,7 +552,7 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
   }
 
   // 空队列通知可能重新入队，并在重入 tick 时消耗已有的唤醒记录。
-  if (!pending_message_.empty() && nullptr != owner_) {
+  if (!pending_message_.empty()) {
     auto wake_timepoint = pending_message_.front().expired_timepoint;
     if (max_count <= 0 && nullptr != get_ready_connection_handle()) {
       auto next_tick_time = owner_->get_next_tick_time();
@@ -569,16 +572,13 @@ LIBATAPP_MACRO_API void atapp_endpoint::add_waker(atfw::util::time::time_utility
     return;
   }
   if (wakeup_time < nearest_waker_ || nearest_waker_ == std::chrono::system_clock::from_time_t(0)) {
-    if (nullptr != owner_) {
-      if (owner_->add_endpoint_waker(wakeup_time, watcher_, nearest_waker_)) {
-        nearest_waker_ = wakeup_time;
-        FWLOGDEBUG("atapp {:#x}({}) update waker for {}({:#x}, {}) to {}us later", owner_->get_app_id(),
-                   owner_->get_app_name(), reinterpret_cast<const void *>(this), get_id(), get_name(),
-                   std::max<int64_t>(std::chrono::duration_cast<std::chrono::microseconds>(nearest_waker_ -
-                                                                                           get_owner()->get_sys_now())
-                                         .count(),
-                                     0));
-      }
+    if (owner_->add_endpoint_waker(wakeup_time, watcher_, nearest_waker_)) {
+      nearest_waker_ = wakeup_time;
+      FWLOGDEBUG(
+          "atapp {:#x}({}) update waker for {}({:#x}, {}) to {}us later", owner_->get_app_id(), owner_->get_app_name(),
+          reinterpret_cast<const void *>(this), get_id(), get_name(),
+          std::max<int64_t>(
+              std::chrono::duration_cast<std::chrono::microseconds>(nearest_waker_ - app::get_sys_now()).count(), 0));
     }
   }
 }
@@ -631,10 +631,8 @@ void atapp_endpoint::cancel_pending_messages() {
     return;
   }
 
-  if (nullptr != owner_) {
-    FWLOGDEBUG("atapp {:#x}({}) cancel pending message to {}({:#x}, {})", owner_->get_app_id(), owner_->get_app_name(),
-               reinterpret_cast<const void *>(this), get_id(), get_name());
-  }
+  FWLOGDEBUG("atapp {:#x}({}) cancel pending message to {}({:#x}, {})", owner_->get_app_id(), owner_->get_app_name(),
+             reinterpret_cast<const void *>(this), get_id(), get_name());
 
   std::list<pending_message_t> pending_messages;
   pending_messages.swap(pending_message_);
@@ -667,15 +665,10 @@ void atapp_endpoint::trigger_on_receive_forward_response(atapp_connection_handle
                                                          uint64_t sequence, int32_t error_code,
                                                          gsl::span<const unsigned char> data,
                                                          const atapp::protocol::atapp_metadata *metadata) {
-  atframework::atapp::app *app = get_owner();
-  if (nullptr == app) {
-    return;
-  }
-
   // 发送回调可能已关闭并释放句柄，此时直接通知应用层。
   if (nullptr != handle && refer_connections_.count(handle) != 0) {
     if (auto *connector = handle->get_connector()) {
-      connector->on_receive_forward_response(app->get_id(), handle, type, sequence, error_code, data, metadata);
+      connector->on_receive_forward_response(owner_->get_id(), handle, type, sequence, error_code, data, metadata);
       return;
     }
   }
@@ -688,12 +681,12 @@ void atapp_endpoint::trigger_on_receive_forward_response(atapp_connection_handle
   msg.type = type;
 
   app::message_sender_t sender;
-  sender.direct_source_id = app->get_id();
+  sender.direct_source_id = owner_->get_id();
   sender.remote = this;
   sender.id = get_id();
   sender.name = get_name();
 
-  app->trigger_event_on_forward_response(sender, msg, error_code);
+  owner_->trigger_event_on_forward_response(sender, msg, error_code);
 }
 
 LIBATAPP_MACRO_NAMESPACE_END
