@@ -312,8 +312,8 @@ test source for fixtures/helpers; do not copy the former schematic structs or in
   connector, endpoint, and discovery objects. Use multi-app/atbus setup only when cross-node behavior is the subject.
 - For asynchronous I/O, pump the existing fixture until a named observable condition, then assert that condition and the
   business result. A short yield and wall timeout may help libuv progress/prevent a hang, but neither is the oracle.
-- Use `app::set_sys_now(...)` only when the current build exposes mock time and timer behavior is the subject. It is
-  process-global: keep affected cases serial, avoid cross-app interference, and restore the project clock on every exit.
+- Use `atapp::test_access::set_sys_now(...)` only in Debug builds to test timers. It changes process-global time.
+  Keep affected cases serial, avoid cross-app interference, and restore the project clock on every exit.
 - Do not enlarge idle timeouts, retry budgets, expiry, discovery labels, or readiness data merely to keep a connection
   alive until green. Change such configuration only when source-backed isolation is required and the value is outside the
   behavior being asserted; document that boundary in the case.

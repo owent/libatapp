@@ -19,13 +19,68 @@
 
 LIBATAPP_MACRO_NAMESPACE_BEGIN
 
-void atapp_endpoint::internal_accessor::close(atapp_endpoint &endpoint) {
-  // 显式移除时立即释放唤醒记录，避免弱引用一直占用队列直到原消息超时。
-  if (endpoint.nearest_waker_ != decltype(endpoint.nearest_waker_){} && !endpoint.owner_->is_closing()) {
+void atapp_endpoint::internal_accessor::cancel_waker(atapp_endpoint &endpoint) {
+  if (endpoint.nearest_waker_ != std::chrono::system_clock::from_time_t(0)) {
     endpoint.owner_->endpoint_waker_.erase(std::make_pair(endpoint.nearest_waker_, &endpoint));
-    endpoint.nearest_waker_ = {};
+    endpoint.nearest_waker_ = std::chrono::system_clock::from_time_t(0);
   }
+}
+
+void atapp_endpoint::internal_accessor::close(atapp_endpoint &endpoint) {
+  cancel_waker(endpoint);
   endpoint.reset();
+}
+
+void atapp_endpoint::internal_accessor::touch(atapp_endpoint &endpoint) noexcept {
+  if ((endpoint.flags_ & (kCheckMask | kCheckHandle)) != 0) {
+    endpoint.flags_ &= ~(kCheckMask | kCheckHandle);
+  }
+}
+
+bool atapp_endpoint::internal_accessor::check_leak(atapp_endpoint &endpoint, bool odd, bool has_downstream) {
+  auto &owner = *endpoint.owner_;
+  const auto previous = endpoint.flags_ & kCheckMask;
+  endpoint.flags_ &= ~kCheckMask;
+  const bool pending = !endpoint.pending_message_.empty();
+  if (endpoint.is_busy() || (!pending && endpoint.has_connection_handle() && !is_replaced(endpoint))) {
+    return false;
+  }
+  auto wake = pending ? endpoint.get_next_pending_message_timeout() : endpoint.gc_timepoint_;
+  if (pending && endpoint.get_ready_connection_handle() != nullptr) {
+    wake = (std::min)(wake, owner.get_next_tick_time());
+  }
+  auto iter = owner.endpoint_waker_.find(std::make_pair(endpoint.nearest_waker_, &endpoint));
+  if (iter != owner.endpoint_waker_.end() && iter->second.endpoint.lock().get() == &endpoint &&
+      (!pending || endpoint.nearest_waker_ <= wake)) {
+    return false;
+  }
+  // 唤醒记录可能已丢失，不能依赖 nearest_waker_ 去重。由下一次 tick 处理补发、超时和正常 GC。
+  if (pending || has_downstream || wake > owner.get_last_tick_time()) {
+    if (owner.add_endpoint_waker(wake, endpoint.watcher_, endpoint.nearest_waker_)) {
+      endpoint.nearest_waker_ = wake;
+    }
+    return false;
+  }
+  // 双索引或重新扫描可能重复访问同一对象，必须匹配上一轮。
+  endpoint.flags_ |= odd ? kCheckOdd : kCheckEven;
+  return previous == (odd ? kCheckEven : kCheckOdd);
+}
+
+void atapp_endpoint::internal_accessor::release_leaked(ptr_t endpoint) {
+  auto &owner = *endpoint->owner_;
+  FWLOGWARNING("atapp {:#x} release leaked endpoint {:#x}({}), flags={:#x}, gc={:%F %T}, waker={:%F %T}",
+               owner.get_app_id(), endpoint->get_id(), endpoint->get_name(), endpoint->flags_, endpoint->gc_timepoint_,
+               endpoint->nearest_waker_);
+  if ((endpoint->flags_ & kCheckMask) != 0) {
+    owner.remove_endpoint(endpoint);
+  }
+}
+
+void atapp_endpoint::internal_accessor::consume_waker(atapp_endpoint &endpoint,
+                                                      atfw::util::time::time_utility::raw_time_t wakeup_time) {
+  if (endpoint.nearest_waker_ == wakeup_time) {
+    endpoint.nearest_waker_ = std::chrono::system_clock::from_time_t(0);
+  }
 }
 
 bool atapp_endpoint::internal_accessor::begin_connect(atapp_endpoint &endpoint,
@@ -33,7 +88,8 @@ bool atapp_endpoint::internal_accessor::begin_connect(atapp_endpoint &endpoint,
   if ((endpoint.flags_ & (kConnecting | kClosing)) != 0 || now < endpoint.next_connect_timepoint_) {
     return false;
   }
-  endpoint.flags_ = (endpoint.flags_ & kRetrying) | kConnecting;
+  endpoint.flags_ &= ~(kNotifyOnNextSend | kNotifyAfterBind);
+  endpoint.flags_ |= kConnecting;
   return true;
 }
 
@@ -43,12 +99,11 @@ void atapp_endpoint::internal_accessor::end_connect(atapp_endpoint &endpoint,
     return;
   }
   const bool bound = endpoint.has_connection_handle();
-  if (bound) {
-    endpoint.flags_ &= ~kConnecting;
-  } else {
-    endpoint.flags_ &= kRetrying;
+  endpoint.flags_ &= ~kConnecting;
+  if (!bound) {
+    endpoint.flags_ &= ~(kNotifyOnNextSend | kNotifyAfterBind);
   }
-  endpoint.next_connect_timepoint_ = bound ? decltype(retry_at){} : retry_at;
+  endpoint.next_connect_timepoint_ = bound ? std::chrono::system_clock::from_time_t(0) : retry_at;
 }
 
 LIBATAPP_MACRO_API atapp_endpoint::atapp_endpoint(app &owner, construct_helper_t &)
@@ -61,9 +116,12 @@ LIBATAPP_MACRO_API atapp_endpoint::atapp_endpoint(app &owner, construct_helper_t
 #endif
 {
   nearest_waker_ = std::chrono::system_clock::from_time_t(0);
+  reset_gc_timepoint(owner.get_last_tick_time());
+}
 
-  gc_timepoint_ = owner.get_last_tick_time();
-  const auto &endpoint_gc_timeout = owner.get_origin_configure().timer().endpoint_gc_timeout();
+void atapp_endpoint::reset_gc_timepoint(atfw::util::time::time_utility::raw_time_t now) {
+  gc_timepoint_ = now;
+  const auto &endpoint_gc_timeout = owner_->get_origin_configure().timer().endpoint_gc_timeout();
   if (endpoint_gc_timeout.seconds() < 0) {
     gc_timepoint_ += std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(60));
   } else {
@@ -72,6 +130,16 @@ LIBATAPP_MACRO_API atapp_endpoint::atapp_endpoint(app &owner, construct_helper_t
     gc_timepoint_ += std::chrono::duration_cast<std::chrono::system_clock::duration>(
         std::chrono::nanoseconds(endpoint_gc_timeout.nanos()));
   }
+}
+
+void atapp_endpoint::internal_accessor::defer_replaced_endpoint(atapp_endpoint &endpoint) {
+  touch(endpoint);
+  endpoint.flags_ |= kReplaced;
+  // 无连接的端点已在等待 GC，保留原有期限。
+  if (endpoint.has_connection_handle()) {
+    endpoint.reset_gc_timepoint((std::max)(app::get_sys_now(), endpoint.owner_->get_next_tick_time()));
+  }
+  endpoint.add_waker(endpoint.gc_timepoint_);
 }
 
 LIBATAPP_MACRO_API atapp_endpoint::ptr_t atapp_endpoint::create(app &owner) {
@@ -99,13 +167,9 @@ void atapp_endpoint::reset() {
 
   cancel_pending_messages();
 
-  handle_set_t handles;
-  handles.swap(refer_connections_);
-
-  for (handle_set_t::const_iterator iter = handles.begin(); iter != handles.end(); ++iter) {
-    if (*iter != nullptr) {
-      atapp_endpoint_bind_helper::unbind(**iter, *this);
-    }
+  // 关闭一个句柄的回调可能同时释放其他句柄。
+  while (!refer_connections_.empty()) {
+    atapp_endpoint_bind_helper::unbind(**refer_connections_.begin(), *this);
   }
 }
 
@@ -160,6 +224,10 @@ LIBATAPP_MACRO_API void atapp_endpoint::update_discovery(const etcd_discovery_no
 }
 
 void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery, bool notified) noexcept {
+  internal_accessor::touch(*this);
+  if (notified) {
+    flags_ &= ~kReplaced;
+  }
   const bool discovery_changed = (discovery != discovery_);
   discovery_ = discovery;
 
@@ -191,7 +259,7 @@ void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery
   // 无版本节点的原地更新由 PUT 或显式 update_discovery 通知。普通发送不能解除冷却。
   if (notified || discovery_changed || has_version ||
       discovery_applied_inherited_labels_hash_ != current_inherited_labels_hash) {
-    next_connect_timepoint_ = {};
+    next_connect_timepoint_ = std::chrono::system_clock::from_time_t(0);
   }
 
   discovery_applied_version_ = current_version;
@@ -277,6 +345,7 @@ void atapp_endpoint::apply_discovery(const etcd_discovery_node::ptr_t &discovery
 LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, uint64_t &msg_sequence,
                                                                 gsl::span<const unsigned char> data,
                                                                 const atapp::protocol::atapp_metadata *metadata) {
+  internal_accessor::touch(*this);
   // Closing
   if ((flags_ & kClosing) != 0 || nullptr == owner_) {
     trigger_on_receive_forward_response(get_ready_connection_handle(), type, msg_sequence, EN_ATBUS_ERR_CLOSING, data,
@@ -288,6 +357,9 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
     return EN_ATBUS_ERR_SUCCESS;
   }
 
+  if ((flags_ & kReplaced) != 0) {
+    reset_gc_timepoint(app::get_sys_now());
+  }
   bool first_message = pending_message_.empty();
   do {
     if (!first_message) {
@@ -383,11 +455,7 @@ LIBATAPP_MACRO_API int32_t atapp_endpoint::push_forward_message(int32_t type, ui
 
 LIBATAPP_MACRO_API int32_t
 atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw_time_t &tick_time, int32_t max_count) {
-  // Including equal
-  if (nearest_waker_ <= tick_time) {
-    nearest_waker_ = std::chrono::system_clock::from_time_t(0);
-  }
-
+  internal_accessor::touch(*this);
   int ret = 0;
   // 建连时订阅的连接器还需要在首次入队失败或没有发送时检查空队列。
   if ((flags_ & kRetrying) != 0 || (pending_message_.empty() && (flags_ & kNotifyOnNextSend) == 0)) {
@@ -477,7 +545,11 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
 }
 
 LIBATAPP_MACRO_API void atapp_endpoint::add_waker(atfw::util::time::time_utility::raw_time_t wakeup_time) {
-  if (wakeup_time < nearest_waker_ || std::chrono::system_clock::to_time_t(nearest_waker_) == 0) {
+  internal_accessor::touch(*this);
+  if ((flags_ & kClosing) != 0) {
+    return;
+  }
+  if (wakeup_time < nearest_waker_ || nearest_waker_ == std::chrono::system_clock::from_time_t(0)) {
     if (nullptr != owner_) {
       if (owner_->add_endpoint_waker(wakeup_time, watcher_, nearest_waker_)) {
         nearest_waker_ = wakeup_time;

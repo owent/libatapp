@@ -7,7 +7,7 @@
 // F.1: send returns NO_CONNECTION → handle unready → bus reconnects → send success
 // F.2: proxy ready cascade → downstream ready + pending messages flushed
 // F.3: proxy unready cascade → downstream also unready
-// F.4: proxy handle removed → downstream on_close_connection → both removed
+// F.4: proxy endpoint removed → forwarding continues until topology timeout
 // F.5: downstream removed first → proxy removed → stale proxy_for handled safely
 
 #include <atframe/atapp.h>
@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "atapp_test_access.h"
 #include "frame/test_macros.h"
 
 namespace {
@@ -307,7 +308,7 @@ CASE_TEST(atapp_error_recovery, send_fail_reconnect_then_success) {
       },
       std::chrono::seconds(8), upstream, node1, node2);
 
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
 
   // Step 1: Verify initial message delivery (direct connection)
   setup_receive_callback(node2, "F.1");
@@ -320,9 +321,9 @@ CASE_TEST(atapp_error_recovery, send_fail_reconnect_then_success) {
   }
 
   // Step 2: Force handle unready (simulates on_send_forward_request detecting NO_CONNECTION)
-  // set_handle_unready_by_bus_id also starts a reconnect timer at now+start_interval (2s)
-  n1_conn->set_handle_unready_by_bus_id(node2.get_app_id());
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  // test_access::set_unready also starts a reconnect timer at now+start_interval (2s)
+  atapp::test_access::set_unready(n1_conn, node2.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
   node1.tick();
 
   // Step 3: Send while unready → message goes to pending queue
@@ -342,9 +343,9 @@ CASE_TEST(atapp_error_recovery, send_fail_reconnect_then_success) {
   // Step 4: Pump until reconnect timer fires (2s) → try_direct_reconnect finds
   // bus endpoint still available (kSameUpstreamPeer, proxy_bus_id=0) →
   // on_start_connect_to_connected_endpoint → set_handle_ready → pending flushed
-  pump_apps_until([&]() { return n1_conn->is_connection_handle_ready(node2.get_app_id()); }, std::chrono::seconds(8),
+  pump_apps_until([&]() { return atapp::test_access::is_ready(n1_conn, node2.get_app_id()); }, std::chrono::seconds(8),
                   upstream, node1, node2);
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
 
   // Step 5: Pump to let pending messages be delivered
   pump_apps_until([&]() { return g_recovery_test_ctx.received_message_count >= 1; }, std::chrono::seconds(8), upstream,
@@ -404,26 +405,26 @@ CASE_TEST(atapp_error_recovery, proxy_ready_cascade_downstream) {
   CASE_EXPECT_TRUE(n1_conn != nullptr);
   if (!n1_conn) return;
 
-  pump_apps_until([&]() { return n1_conn->is_connection_handle_ready(downstream.get_app_id()); },
+  pump_apps_until([&]() { return atapp::test_access::is_ready(n1_conn, downstream.get_app_id()); },
                   std::chrono::seconds(8), proxy_node, node1, downstream);
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(downstream.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
 
   // Verify proxy_for relationship: proxy handle should proxy for downstream
-  auto dbg_proxy = n1_conn->get_connection_handle_debug_info(proxy_node.get_app_id());
+  auto dbg_proxy = atapp::test_access::handle_info(n1_conn, proxy_node.get_app_id());
   CASE_EXPECT_TRUE(dbg_proxy.exists);
   CASE_EXPECT_GE(dbg_proxy.proxy_for_count, 1u);
   CASE_MSG_INFO() << "F.2: proxy handle proxy_for_count=" << dbg_proxy.proxy_for_count << '\n';
 
   // Verify downstream handle uses proxy
-  auto dbg_down = n1_conn->get_connection_handle_debug_info(downstream.get_app_id());
+  auto dbg_down = atapp::test_access::handle_info(n1_conn, downstream.get_app_id());
   CASE_EXPECT_TRUE(dbg_down.exists);
   CASE_EXPECT_EQ(proxy_node.get_app_id(), dbg_down.proxy_bus_id);
   CASE_MSG_INFO() << "F.2: downstream proxy_bus_id=0x" << std::hex << dbg_down.proxy_bus_id << std::dec << '\n';
 
   // Step 1: Make proxy unready → cascade → downstream also unready
-  n1_conn->set_handle_unready_by_bus_id(proxy_node.get_app_id());
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(proxy_node.get_app_id()));
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(downstream.get_app_id()));
+  atapp::test_access::set_unready(n1_conn, proxy_node.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
 
   // Step 2: Send to downstream → message goes to pending queue (handle unready)
   setup_receive_callback(downstream, "F.2");
@@ -439,9 +440,9 @@ CASE_TEST(atapp_error_recovery, proxy_ready_cascade_downstream) {
   }
 
   // Step 3: Make proxy ready → cascade → downstream ready → pending messages flushed
-  n1_conn->set_handle_ready_by_bus_id(proxy_node.get_app_id());
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(proxy_node.get_app_id()));
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(downstream.get_app_id()));
+  atapp::test_access::set_ready(n1_conn, proxy_node.get_app_id());
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
 
   // Step 4: Pump to let waker fire and deliver pending messages
   pump_apps_until([&]() { return g_recovery_test_ctx.received_message_count >= 1; }, std::chrono::seconds(8),
@@ -498,30 +499,30 @@ CASE_TEST(atapp_error_recovery, proxy_unready_cascade_downstream) {
   CASE_EXPECT_TRUE(n1_conn != nullptr);
   if (!n1_conn) return;
 
-  pump_apps_until([&]() { return n1_conn->is_connection_handle_ready(downstream.get_app_id()); },
+  pump_apps_until([&]() { return atapp::test_access::is_ready(n1_conn, downstream.get_app_id()); },
                   std::chrono::seconds(8), proxy_node, node1, downstream);
 
   // Verify both handles are ready
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(proxy_node.get_app_id()));
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(downstream.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
 
   // Verify flags before unready
-  auto dbg_proxy_before = n1_conn->get_connection_handle_debug_info(proxy_node.get_app_id());
-  auto dbg_down_before = n1_conn->get_connection_handle_debug_info(downstream.get_app_id());
+  auto dbg_proxy_before = atapp::test_access::handle_info(n1_conn, proxy_node.get_app_id());
+  auto dbg_down_before = atapp::test_access::handle_info(n1_conn, downstream.get_app_id());
   CASE_EXPECT_NE(0u, dbg_proxy_before.flags & kAtbusHandleFlagReady);
   CASE_EXPECT_NE(0u, dbg_down_before.flags & kAtbusHandleFlagReady);
 
   // Make proxy unready → cascade → downstream also unready
-  n1_conn->set_handle_unready_by_bus_id(proxy_node.get_app_id());
+  atapp::test_access::set_unready(n1_conn, proxy_node.get_app_id());
 
   // Verify proxy is unready
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(proxy_node.get_app_id()));
-  auto dbg_proxy_after = n1_conn->get_connection_handle_debug_info(proxy_node.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
+  auto dbg_proxy_after = atapp::test_access::handle_info(n1_conn, proxy_node.get_app_id());
   CASE_EXPECT_EQ(0u, dbg_proxy_after.flags & kAtbusHandleFlagReady);
 
   // Verify downstream is ALSO unready (cascade)
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(downstream.get_app_id()));
-  auto dbg_down_after = n1_conn->get_connection_handle_debug_info(downstream.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
+  auto dbg_down_after = atapp::test_access::handle_info(n1_conn, downstream.get_app_id());
   CASE_EXPECT_EQ(0u, dbg_down_after.flags & kAtbusHandleFlagReady);
 
   CASE_MSG_INFO() << "F.3: proxy flags: 0x" << std::hex << dbg_proxy_after.flags << ", downstream flags: 0x"
@@ -531,8 +532,7 @@ CASE_TEST(atapp_error_recovery, proxy_unready_cascade_downstream) {
 
 // ============================================================
 // F.4: proxy_removed_downstream_closed
-// Call on_close_connection for proxy handle → remove_connection_handle →
-// cascade → downstream's on_close_connection → both handles removed.
+// The retained proxy still cascades removal when its topology expires.
 // ============================================================
 CASE_TEST(atapp_error_recovery, proxy_removed_downstream_closed) {
 #if defined(NDEBUG)
@@ -575,35 +575,42 @@ CASE_TEST(atapp_error_recovery, proxy_removed_downstream_closed) {
   CASE_EXPECT_TRUE(n1_conn != nullptr);
   if (!n1_conn) return;
 
-  pump_apps_until([&]() { return n1_conn->is_connection_handle_ready(downstream.get_app_id()); },
+  pump_apps_until([&]() { return atapp::test_access::is_ready(n1_conn, downstream.get_app_id()); },
                   std::chrono::seconds(8), proxy_node, node1, downstream);
 
   // Verify both handles exist and are ready
-  CASE_EXPECT_TRUE(n1_conn->has_connection_handle(proxy_node.get_app_id()));
-  CASE_EXPECT_TRUE(n1_conn->has_connection_handle(downstream.get_app_id()));
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(proxy_node.get_app_id()));
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(downstream.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::has_handle(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::has_handle(n1_conn, downstream.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
 
   // Verify proxy_for relationship
-  auto dbg_proxy = n1_conn->get_connection_handle_debug_info(proxy_node.get_app_id());
+  auto dbg_proxy = atapp::test_access::handle_info(n1_conn, proxy_node.get_app_id());
   CASE_EXPECT_GE(dbg_proxy.proxy_for_count, 1u);
 
-  // Get proxy's connection handle for on_close_connection
-  auto *proxy_ep = node1.get_endpoint(proxy_node.get_app_id());
-  CASE_EXPECT_TRUE(proxy_ep != nullptr);
-  if (!proxy_ep) return;
-  auto *proxy_conn_handle = proxy_ep->get_ready_connection_handle();
-  CASE_EXPECT_TRUE(proxy_conn_handle != nullptr);
-  if (!proxy_conn_handle) return;
+  node1.remove_endpoint(proxy_node.get_app_id());
+  CASE_EXPECT_TRUE(node1.get_endpoint(proxy_node.get_app_id()) == nullptr);
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
+  setup_receive_callback(downstream, "F.4");
+  CASE_EXPECT_EQ(0, send_test_message(node1, downstream.get_app_id(), "through-proxy"));
+  pump_apps_until([]() { return g_recovery_test_ctx.received_message_count > 0; }, std::chrono::seconds(8), proxy_node,
+                  node1, downstream);
+  CASE_EXPECT_TRUE(g_recovery_test_ctx.received_direct_source_ids ==
+                   std::vector<atapp::app_id_t>({proxy_node.get_app_id()}));
 
-  // Call on_close_connection for proxy → triggers remove_connection_handle →
-  // cascade → downstream's on_close_connection (downstream has app_handle)
-  n1_conn->on_close_connection(*proxy_conn_handle);
-
-  // Verify both handles are removed
-  CASE_EXPECT_FALSE(n1_conn->has_connection_handle(proxy_node.get_app_id()));
-  CASE_EXPECT_FALSE(n1_conn->has_connection_handle(downstream.get_app_id()));
-  CASE_MSG_INFO() << "F.4: both proxy and downstream handles removed after proxy close" << '\n';
+  auto lost = atfw::util::memory::make_strong_rc<atapp::protocol::atapp_topology_info>();
+  lost->set_id(proxy_node.get_app_id());
+  node1.trigger_event_on_topology_event(atapp::etcd_watch_event::kDelete, lost, atapp::etcd_data_version{});
+  const auto proxy = atapp::test_access::handle_info(n1_conn, proxy_node.get_app_id());
+  CASE_EXPECT_TRUE(proxy.exists && !proxy.timer_handle.expired());
+  if (!proxy.exists || proxy.timer_handle.expired()) return;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::test_access::set_sys_now(proxy.lost_topology_timeout);
+  node1.tick();
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, downstream.get_app_id()));
+  CASE_EXPECT_TRUE(proxy.timer_handle.expired());
 #endif
 }
 
@@ -653,15 +660,15 @@ CASE_TEST(atapp_error_recovery, proxy_removed_downstream_safe_cleanup) {
   CASE_EXPECT_TRUE(n1_conn != nullptr);
   if (!n1_conn) return;
 
-  pump_apps_until([&]() { return n1_conn->is_connection_handle_ready(downstream.get_app_id()); },
+  pump_apps_until([&]() { return atapp::test_access::is_ready(n1_conn, downstream.get_app_id()); },
                   std::chrono::seconds(8), proxy_node, node1, downstream);
 
   // Verify both handles exist
-  CASE_EXPECT_TRUE(n1_conn->has_connection_handle(proxy_node.get_app_id()));
-  CASE_EXPECT_TRUE(n1_conn->has_connection_handle(downstream.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::has_handle(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::has_handle(n1_conn, downstream.get_app_id()));
 
   // Verify proxy_for relationship
-  auto dbg_proxy = n1_conn->get_connection_handle_debug_info(proxy_node.get_app_id());
+  auto dbg_proxy = atapp::test_access::handle_info(n1_conn, proxy_node.get_app_id());
   CASE_EXPECT_GE(dbg_proxy.proxy_for_count, 1u);
 
   // Step 1: Remove downstream handle first
@@ -673,7 +680,7 @@ CASE_TEST(atapp_error_recovery, proxy_removed_downstream_safe_cleanup) {
   if (!down_conn_handle) return;
 
   n1_conn->on_close_connection(*down_conn_handle);
-  CASE_EXPECT_FALSE(n1_conn->has_connection_handle(downstream.get_app_id()));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, downstream.get_app_id()));
   CASE_MSG_INFO() << "F.5: downstream handle removed first" << '\n';
 
   // Step 2: Remove proxy handle — proxy_for_bus_id still references downstream
@@ -688,8 +695,8 @@ CASE_TEST(atapp_error_recovery, proxy_removed_downstream_safe_cleanup) {
   n1_conn->on_close_connection(*proxy_conn_handle);
 
   // Verify both handles are gone and no crash occurred
-  CASE_EXPECT_FALSE(n1_conn->has_connection_handle(proxy_node.get_app_id()));
-  CASE_EXPECT_FALSE(n1_conn->has_connection_handle(downstream.get_app_id()));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, downstream.get_app_id()));
   CASE_MSG_INFO() << "F.5: proxy removed after downstream already removed — safe cleanup confirmed" << '\n';
 #endif
 }

@@ -19,6 +19,7 @@
 #include <numeric>
 #include <vector>
 
+#include "atapp_test_access.h"
 #include "frame/test_macros.h"
 
 namespace {
@@ -80,8 +81,9 @@ static void check_retry_during_bind(bool subscribe) {
   CASE_EXPECT_EQ(1, connector->attempts);
 
 #if !defined(NDEBUG)
-  auto restore_time = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
-  atapp::app::set_sys_now(atapp::app::get_sys_now() + app.get_configure_timer_interval());
+  auto restore_time =
+      gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::test_access::set_sys_now(atapp::app::get_sys_now() + app.get_configure_timer_interval());
 #else
   auto deadline = atapp::app::get_sys_now() + app.get_configure_timer_interval();
   while (atapp::app::get_sys_now() < deadline) {
@@ -236,6 +238,66 @@ static void check_watch_replacement(bool snapshot) {
 CASE_TEST(atapp_connector, late_delete_preserves_replacement) { check_watch_replacement(false); }
 
 CASE_TEST(atapp_connector, snapshot_preserves_replacement) { check_watch_replacement(true); }
+
+#if !defined(NDEBUG)
+CASE_TEST(atapp_connector, replaced_name_waits_for_incremental_discovery_before_cleanup) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  auto &app = fixture.app;
+  auto context = std::make_shared<atapp::service_discovery_module::service_discovery_cluster_context>();
+  auto watch = app.get_service_discovery_module()->create_discovery_watcher_callback_list_wrapper(context);
+  watch_event(*watch, "/by_id/worker-2", R"({"id":2,"name":"worker","listen":["ready://localhost:2"]})", 1);
+  auto old = app.mutable_endpoint(app.get_discovery_node_by_id(2));
+  CASE_EXPECT_TRUE(old && old->get_ready_connection_handle() != nullptr);
+  if (!old) return;
+  watch_event(*watch, "/by_id/worker-3", R"({"id":3,"name":"worker"})", 2);
+  CASE_EXPECT_EQ(old.get(), app.get_endpoint(2));
+  atapp::test_access::set_sys_now(app.get_next_tick_time());
+  app.tick();
+  // An incremental update rescues the old ID before its grace period ends.
+  watch_event(*watch, "/by_id/backup-2", R"({"id":2,"name":"backup","listen":["ready://localhost:2"]})", 3);
+  atapp::test_access::set_sys_now(old->get_gc_timepoint());
+  app.tick();
+  CASE_EXPECT_EQ(old.get(), app.get_endpoint(2));
+  CASE_EXPECT_EQ(old.get(), app.get_endpoint("backup"));
+  CASE_EXPECT_TRUE(old->get_ready_connection_handle() != nullptr);
+  // Lose the old DELETE and receive no further updates for 2.
+  watch_event(*watch, "/by_id/backup-4", R"({"id":4,"name":"backup"})", 4);
+  const auto deadline = old->get_gc_timepoint();
+  CASE_EXPECT_TRUE(deadline > app.get_last_tick_time());
+  atapp::test_access::set_sys_now(deadline - std::chrono::seconds(1));
+  app.tick();
+  CASE_EXPECT_EQ(old.get(), app.get_endpoint(2));
+  const unsigned char payload[] = "active";
+  CASE_EXPECT_EQ(0, app.send_message(2, 101, gsl::span<const unsigned char>{payload, sizeof(payload) - 1}));
+  const auto after_send = old->get_gc_timepoint();
+  CASE_EXPECT_TRUE(after_send > deadline);
+  atapp::test_access::set_sys_now(deadline);
+  app.tick();
+  CASE_EXPECT_EQ(old.get(), app.get_endpoint(2));
+  atapp::app::message_sender_t sender;
+  sender.id = 2;
+  sender.remote = old.get();
+  app.trigger_event_on_forward_request(sender, atapp::app::message_t());
+  const auto after_receive = old->get_gc_timepoint();
+  CASE_EXPECT_TRUE(after_receive > after_send);
+  atapp::test_access::set_sys_now(after_send);
+  app.tick();
+  CASE_EXPECT_EQ(old.get(), app.get_endpoint(2));
+  atapp::atapp_endpoint::weak_ptr_t observer = old;
+  old.reset();
+  atapp::test_access::set_sys_now(after_receive);
+  app.tick();
+  CASE_EXPECT_TRUE(observer.expired());
+  CASE_EXPECT_TRUE(app.get_endpoint(2) == nullptr);
+  CASE_EXPECT_TRUE(fixture.connector->connection && fixture.connector->connection->is_closing());
+  CASE_EXPECT_TRUE(app.get_discovery_node_by_id(4) != nullptr);
+  CASE_EXPECT_TRUE(app.get_discovery_node_by_id(4) == app.get_discovery_node_by_name("backup"));
+}
+#endif
 
 CASE_TEST(atapp_connector, older_snapshot_preserves_newer_registration) {
   pending_test_apps fixture;
@@ -445,12 +507,12 @@ CASE_TEST(atapp_connector, subscribed_nested_enqueue_without_outer_send) {
   const bool initialized = fixture.init<waiting_connector>("ready://localhost:1");
   CASE_EXPECT_TRUE(initialized);
   if (!initialized) return;
-  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
   auto &app = fixture.app;
   auto ep = app.mutable_endpoint(fixture.discovery);
   CASE_EXPECT_TRUE(ep != nullptr && ep->has_connection_handle());
   if (!ep) return;
-  atapp::app::set_sys_now(app.get_next_tick_time());
+  atapp::test_access::set_sys_now(app.get_next_tick_time());
   app.tick();
   CASE_EXPECT_TRUE(fixture.connector->queue_sizes == std::vector<size_t>({1, 0}));
   CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({110}));
@@ -469,7 +531,7 @@ CASE_TEST(atapp_connector, nested_tick_during_manual_retry_preserves_timeout_and
           0, get_owner()->send_message(endpoint.get_id(), 202, gsl::span<const unsigned char>{data, sizeof(data) - 1}));
       connection->close();
       // Consume the scheduled wake while the outer retry is still notifying the connector.
-      atapp::app::set_sys_now(get_owner()->get_next_tick_time());
+      atapp::test_access::set_sys_now(get_owner()->get_next_tick_time());
       get_owner()->tick();
     }
   };
@@ -486,7 +548,7 @@ CASE_TEST(atapp_connector, nested_tick_during_manual_retry_preserves_timeout_and
   int timeouts = 0;
   auto restore = gsl::finally([&]() {
     app.set_evt_on_forward_response(nullptr);
-    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+    atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
   });
   app.set_evt_on_forward_response(
       [&](atapp::app &, const atapp::app::message_sender_t &, const atapp::app::message_t &msg, int32_t err) {
@@ -507,11 +569,11 @@ CASE_TEST(atapp_connector, nested_tick_during_manual_retry_preserves_timeout_and
   CASE_EXPECT_EQ(0, timeouts);
   if (ep->get_pending_message_count() != 1) return;
 
-  atapp::app::set_sys_now(ep->get_next_pending_message_timeout());
+  atapp::test_access::set_sys_now(ep->get_next_pending_message_timeout());
   app.tick();
   CASE_EXPECT_EQ(1, timeouts);
   CASE_EXPECT_EQ(0u, ep->get_pending_message_count());
-  atapp::app::set_sys_now(ep->get_gc_timepoint());
+  atapp::test_access::set_sys_now(ep->get_gc_timepoint());
   atapp::atapp_endpoint::weak_ptr_t observer = ep;
   ep.reset();
   app.tick();
@@ -519,6 +581,133 @@ CASE_TEST(atapp_connector, nested_tick_during_manual_retry_preserves_timeout_and
   CASE_EXPECT_EQ(1, timeouts);
 }
 #endif
+
+CASE_TEST(atapp_connector, rebind_preserves_ready_connection_and_releases_old_endpoint) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  auto old = app.mutable_endpoint(fixture.discovery);
+  auto handle = fixture.connector->connection;
+  CASE_EXPECT_TRUE(old && handle && handle->is_ready());
+  if (!old || !handle) return;
+  auto target = atapp::atapp_endpoint::create(app);
+  target->update_discovery(fixture.discovery);
+  target->add_connection_handle(*handle);
+  CASE_EXPECT_FALSE(old->has_connection_handle());
+  CASE_EXPECT_EQ(target.get(), handle->get_endpoint());
+  CASE_EXPECT_EQ(fixture.connector.get(), handle->get_connector());
+  CASE_EXPECT_EQ(handle.get(), target->get_ready_connection_handle());
+  CASE_EXPECT_FALSE(handle->is_closing());
+  app.remove_endpoint(old);
+  const unsigned char data[] = "rebound";
+  uint64_t seq = 0;
+  CASE_EXPECT_EQ(
+      0, target->push_forward_message(201, seq, gsl::span<const unsigned char>{data, sizeof(data) - 1}, nullptr));
+  CASE_EXPECT_TRUE(fixture.connector->sent == std::vector<int32_t>({201}));
+  target->remove_connection_handle(*handle);
+  CASE_EXPECT_TRUE(handle->is_closing());
+  target->add_connection_handle(*handle);
+  CASE_EXPECT_FALSE(target->has_connection_handle());
+  CASE_EXPECT_TRUE(handle->get_endpoint() == nullptr);
+}
+
+CASE_TEST(atapp_connector, forward_callbacks_borrow_sender) {
+  pending_test_apps fixture;
+  const bool initialized = fixture.init();
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto &app = fixture.app;
+  atapp::atapp_endpoint::weak_ptr_t observer;
+  atapp::app::message_sender_t source;
+  int callbacks = 0;
+  auto check = [&](atapp::app &owner, const atapp::app::message_sender_t &sender, const atapp::app::message_t &) {
+    ++callbacks;
+    CASE_EXPECT_TRUE(&sender == &source);
+    const std::string name(sender.name.data(), sender.name.size());
+    auto remote = observer.lock();
+    CASE_EXPECT_TRUE(remote && remote.get() == sender.remote);
+    if (!remote) return 0;
+    auto renamed = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+    auto info = fixture.info;
+    info.set_name("renamed-during-callback");
+    renamed->copy_from(info, atapp::etcd_data_version(), 0);
+    fixture.discovery.reset();
+    owner.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, renamed);
+    CASE_EXPECT_EQ(info.name(), remote->get_name());
+    fixture.discovery = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+    fixture.discovery->copy_from(fixture.info, atapp::etcd_data_version(), 0);
+    owner.remove_endpoint(sender.id);
+    CASE_EXPECT_FALSE(observer.expired());
+    CASE_EXPECT_EQ(fixture.info.id(), remote->get_id());
+    CASE_EXPECT_EQ(fixture.info.name(), name);
+    remote.reset();
+    CASE_EXPECT_TRUE(observer.expired());
+    return 0;
+  };
+  app.set_evt_on_forward_request(check);
+  app.set_evt_on_forward_response([&](atapp::app &owner, const atapp::app::message_sender_t &sender,
+                                      const atapp::app::message_t &msg, int32_t) { return check(owner, sender, msg); });
+  auto restore = gsl::finally([&]() {
+    app.set_evt_on_forward_request(nullptr);
+    app.set_evt_on_forward_response(nullptr);
+  });
+  for (bool response : {false, true}) {
+    observer = app.mutable_endpoint(fixture.discovery);
+    source.id = fixture.info.id();
+    source.remote = app.get_endpoint(source.id);
+    CASE_EXPECT_TRUE(source.remote != nullptr);
+    if (source.remote == nullptr) return;
+    source.name = source.remote->get_name();
+    atapp::app::message_t msg;
+    if (response) {
+      app.trigger_event_on_forward_response(source, msg, EN_ATBUS_ERR_CLOSING);
+    } else {
+      app.trigger_event_on_forward_request(source, msg);
+    }
+    CASE_EXPECT_TRUE(observer.expired());
+  }
+  CASE_EXPECT_EQ(2, callbacks);
+}
+
+CASE_TEST(atapp_connector, close_callback_releases_another_bound_handle) {
+  struct closing_connector : pending_test_connector {
+    using pending_test_connector::pending_test_connector;
+    atapp::atapp_connection_handle::ptr_t extra;
+    int closed = 0;
+    int32_t on_close_connection(atapp::atapp_connection_handle &) override {
+      ++closed;
+      extra.reset();
+      connection.reset();
+      return 0;
+    }
+  };
+  pending_test_apps fixture;
+  const bool initialized = fixture.init<closing_connector>("ready://localhost:1");
+  CASE_EXPECT_TRUE(initialized);
+  if (!initialized) return;
+  auto connector = std::static_pointer_cast<closing_connector>(fixture.connector);
+  auto ep = fixture.app.mutable_endpoint(fixture.discovery);
+  CASE_EXPECT_TRUE(ep && connector->connection);
+  if (!ep || !connector->connection) return;
+  // Both handles invoke the same callback, regardless of the endpoint's iteration order.
+  connector->extra = std::move(connector->connection);
+  auto other = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
+  auto info = fixture.info;
+  info.set_id(info.id() + 1);
+  info.set_name("other");
+  other->copy_from(info, atapp::etcd_data_version(), 0);
+  auto other_ep = fixture.app.mutable_endpoint(other);
+  CASE_EXPECT_TRUE(other_ep && connector->connection);
+  if (!other_ep || !connector->connection) return;
+  ep->add_connection_handle(*connector->connection);
+  fixture.app.remove_endpoint(ep);
+  CASE_EXPECT_EQ(2, connector->closed);
+  CASE_EXPECT_FALSE(ep->has_connection_handle());
+  CASE_EXPECT_FALSE(other_ep->has_connection_handle());
+  CASE_EXPECT_TRUE(!connector->connection && !connector->extra);
+}
 
 CASE_TEST(atapp_connector, pending_notifications_follow_bound_connectors) {
   pending_test_apps fixture;
@@ -697,8 +886,8 @@ CASE_TEST(atapp_connector, reconnect_old_id_preserves_replacement_name) {
   CASE_EXPECT_EQ(current, app.get_endpoint(info.name()));
 
 #if !defined(NDEBUG)
-  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
-  atapp::app::set_sys_now(atapp::app::get_sys_now() + app.get_configure_timer_interval());
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::test_access::set_sys_now(atapp::app::get_sys_now() + app.get_configure_timer_interval());
   app.tick();
 #endif
   CASE_EXPECT_EQ(0, app.send_message(fixture.info.id(), 102, data));
@@ -719,7 +908,7 @@ CASE_TEST(atapp_connector, stale_discovery_after_gc_preserves_replacement_name) 
   const bool initialized = fixture.init();
   CASE_EXPECT_TRUE(initialized);
   if (!initialized) return;
-  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
   auto &app = fixture.app;
   auto &registry = app.get_service_discovery_module()->get_global_discovery();
   registry.add_node(fixture.discovery);
@@ -738,7 +927,7 @@ CASE_TEST(atapp_connector, stale_discovery_after_gc_preserves_replacement_name) 
   registry.add_node(replacement);
   app.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kPut, replacement);
   CASE_EXPECT_EQ(0, app.send_message(replacement, 101, data));
-  atapp::app::set_sys_now(gc);
+  atapp::test_access::set_sys_now(gc);
   app.tick();
   CASE_EXPECT_TRUE(app.get_endpoint(fixture.info.id()) == nullptr);
   CASE_EXPECT_TRUE(registry.get_node_by_name(info.name()) == replacement);
@@ -1148,7 +1337,7 @@ CASE_TEST(atapp_connector, ready_queue_skips_expired_and_reschedules_remaining_m
   std::vector<int32_t> expired;
   auto restore = gsl::finally([&]() {
     app.set_evt_on_forward_response(nullptr);
-    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+    atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
   });
   app.set_evt_on_forward_response(
       [&](atapp::app &, const atapp::app::message_sender_t &sender, const atapp::app::message_t &msg, int32_t err) {
@@ -1165,7 +1354,7 @@ CASE_TEST(atapp_connector, ready_queue_skips_expired_and_reschedules_remaining_m
   CASE_EXPECT_TRUE(ep != nullptr);
   if (ep == nullptr) return;
   const auto deadline = ep->get_next_pending_message_timeout();
-  atapp::app::set_sys_now(deadline - std::chrono::seconds(1));
+  atapp::test_access::set_sys_now(deadline - std::chrono::seconds(1));
   app.tick();
   // Fill one send batch plus one more message. Only the next tick can drain the remainder.
   const int32_t limit = app.get_origin_configure().bus().loop_times();
@@ -1181,11 +1370,11 @@ CASE_TEST(atapp_connector, ready_queue_skips_expired_and_reschedules_remaining_m
   fixture.discovery->copy_from(fixture.info, atapp::etcd_discovery_node::node_version(), 0);
   CASE_EXPECT_EQ(0, app.send_message(fixture.discovery, 202 + limit, data));
   CASE_EXPECT_TRUE(ep->get_ready_connection_handle() != nullptr);
-  atapp::app::set_sys_now(deadline);
+  atapp::test_access::set_sys_now(deadline);
   app.tick();
   CASE_EXPECT_TRUE(expired == std::vector<int32_t>({201}));
   // tick() may run several rounds. Check the recorded tick times instead of wall-clock speed.
-  atapp::app::set_sys_now(app.get_next_tick_time());
+  atapp::test_access::set_sys_now(app.get_next_tick_time());
   app.tick();
   expected.push_back(202 + limit);
   CASE_EXPECT_TRUE(fixture.connector->sent == expected);
@@ -1220,7 +1409,7 @@ CASE_TEST(atapp_connector, handleless_pending_timeout_gc_and_cancel_preserve_sen
   auto restore = gsl::finally([&]() {
     app.set_evt_on_forward_response(nullptr);
 #if !defined(NDEBUG)
-    atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+    atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
 #endif
   });
   app.set_evt_on_forward_response(
@@ -1258,7 +1447,7 @@ CASE_TEST(atapp_connector, handleless_pending_timeout_gc_and_cancel_preserve_sen
   const auto gc_time = ep->get_gc_timepoint();
 
   // First message expires without handle -> sender info must still be populated.
-  atapp::app::set_sys_now(ep->get_next_pending_message_timeout());
+  atapp::test_access::set_sys_now(ep->get_next_pending_message_timeout());
   app.tick();
   CASE_EXPECT_EQ(1u, responses.size());
   if (responses.size() == 1u) {
@@ -1271,7 +1460,7 @@ CASE_TEST(atapp_connector, handleless_pending_timeout_gc_and_cancel_preserve_sen
 
   // Enqueue a second message right before GC timepoint -> GC must wait for pending expiry.
   const auto before_gc = gc_time - std::chrono::seconds(2);
-  atapp::app::set_sys_now(before_gc);
+  atapp::test_access::set_sys_now(before_gc);
   app.tick();
   CASE_EXPECT_EQ(ep, app.get_endpoint(info.id()));
   if (ep != app.get_endpoint(info.id())) return;
@@ -1280,7 +1469,7 @@ CASE_TEST(atapp_connector, handleless_pending_timeout_gc_and_cancel_preserve_sen
   const auto deadline = ep->get_next_pending_message_timeout();
   CASE_EXPECT_TRUE(deadline > gc_time);
 
-  atapp::app::set_sys_now(gc_time);
+  atapp::test_access::set_sys_now(gc_time);
   app.tick();
   CASE_EXPECT_EQ(ep, app.get_endpoint(info.id()));
   if (ep != app.get_endpoint(info.id())) return;
@@ -1288,7 +1477,7 @@ CASE_TEST(atapp_connector, handleless_pending_timeout_gc_and_cancel_preserve_sen
   CASE_EXPECT_EQ(1u, responses.size());
 
   // Once the pending message times out, GC immediately reclaims the idle endpoint.
-  atapp::app::set_sys_now(deadline);
+  atapp::test_access::set_sys_now(deadline);
   app.tick();
   CASE_EXPECT_EQ(2u, responses.size());
   if (responses.size() == 2u) {

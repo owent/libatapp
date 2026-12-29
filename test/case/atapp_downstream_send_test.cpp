@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "atapp_test_access.h"
 #include "frame/test_macros.h"
 
 namespace {
@@ -419,7 +420,7 @@ CASE_TEST(atapp_downstream_send, downstream_connected_send_success) {
 // ============================================================
 CASE_TEST(atapp_downstream_send, downstream_reconnect_before_timeout) {
 #if defined(NDEBUG)
-  CASE_MSG_INFO() << CASE_MSG_FCOLOR(YELLOW) << "set_handle_unready_by_bus_id() only available in Debug builds, skip"
+  CASE_MSG_INFO() << CASE_MSG_FCOLOR(YELLOW) << "test_access::set_unready() only available in Debug builds, skip"
                   << '\n';
   return;
 #else
@@ -464,7 +465,7 @@ CASE_TEST(atapp_downstream_send, downstream_reconnect_before_timeout) {
   CASE_EXPECT_TRUE(up_connector != nullptr);
   if (up_connector) {
     CASE_MSG_INFO() << "C.3: Setting handle unready to simulate disconnect..." << '\n';
-    up_connector->set_handle_unready_by_bus_id(apps.downstream.get_app_id());
+    atapp::test_access::set_unready(up_connector, apps.downstream.get_app_id());
   }
 
   // Second message: should go to pending queue
@@ -484,7 +485,7 @@ CASE_TEST(atapp_downstream_send, downstream_reconnect_before_timeout) {
   // Simulate reconnect — set handle back to ready
   if (up_connector) {
     CASE_MSG_INFO() << "C.3: Setting handle ready to simulate reconnect..." << '\n';
-    up_connector->set_handle_ready_by_bus_id(apps.downstream.get_app_id());
+    atapp::test_access::set_ready(up_connector, apps.downstream.get_app_id());
   }
 
   // Pump to let pending message be delivered
@@ -555,7 +556,7 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
 
   // Verify handle exists and is ready before topology removal
   if (up_connector) {
-    CASE_EXPECT_TRUE(up_connector->has_connection_handle(apps.downstream.get_app_id()));
+    CASE_EXPECT_TRUE(atapp::test_access::has_handle(up_connector, apps.downstream.get_app_id()));
   }
 
   // Remove topology for downstream — sets kLostTopology flag
@@ -568,15 +569,15 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
 
   // Handle should still exist with kLostTopology flag set
   if (up_connector) {
-    CASE_EXPECT_TRUE(up_connector->has_connection_handle(apps.downstream.get_app_id()));
-    CASE_EXPECT_TRUE(up_connector->has_lost_topology_flag(apps.downstream.get_app_id()));
+    CASE_EXPECT_TRUE(atapp::test_access::has_handle(up_connector, apps.downstream.get_app_id()));
+    CASE_EXPECT_TRUE(atapp::test_access::has_lost_topology(up_connector, apps.downstream.get_app_id()));
     CASE_MSG_INFO() << "C.4: has_lost_topology_flag="
-                    << up_connector->has_lost_topology_flag(apps.downstream.get_app_id()) << '\n';
+                    << atapp::test_access::has_lost_topology(up_connector, apps.downstream.get_app_id()) << '\n';
   }
 
   // Simulate handle becoming unready after topology loss
   if (up_connector) {
-    up_connector->set_handle_unready_by_bus_id(apps.downstream.get_app_id());
+    atapp::test_access::set_unready(up_connector, apps.downstream.get_app_id());
   }
 
   // Verify handle is unready
@@ -599,9 +600,10 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
   bool handle_removed = false;
 
   for (int i = 1; i <= 1000; ++i) {
-    atframework::atapp::app::set_sys_now(now + std::chrono::milliseconds(i * 50));
+    atframework::atapp::test_access::set_sys_now(now + std::chrono::milliseconds(i * 50));
     apps.upstream.tick();
-    if (!handle_removed && up_connector && !up_connector->has_connection_handle(apps.downstream.get_app_id())) {
+    if (!handle_removed && up_connector &&
+        !atapp::test_access::has_handle(up_connector, apps.downstream.get_app_id())) {
       handle_removed = true;
       CASE_MSG_INFO() << "C.4: handle removed after " << i * 50 << "ms" << '\n';
     }
@@ -622,7 +624,7 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
   CASE_MSG_INFO() << "C.4: handle_removed=" << handle_removed << '\n';
 
   // After GC timeout, verify endpoint is cleaned up
-  atframework::atapp::app::set_sys_now(now + std::chrono::seconds(200));
+  atframework::atapp::test_access::set_sys_now(now + std::chrono::seconds(200));
   apps.upstream.tick();
 
   ep_down = apps.upstream.get_endpoint(apps.downstream.get_app_id());
@@ -630,6 +632,6 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
   CASE_MSG_INFO() << "C.4: endpoint cleaned up after GC=" << (!ep_down) << '\n';
 
   // Restore system time
-  atframework::atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  atframework::atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
 #endif
 }

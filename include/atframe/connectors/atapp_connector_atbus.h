@@ -60,31 +60,6 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
   LIBATAPP_MACRO_API const atbus::topology_policy_rule &get_topology_policy_rule() const noexcept;
 
-#if !defined(NDEBUG)
-  LIBATAPP_MACRO_API atbus::bus_id_t get_connection_handle_proxy_bus_id(atbus::bus_id_t target_bus_id) const noexcept;
-  LIBATAPP_MACRO_API bool has_connection_handle(atbus::bus_id_t target_bus_id) const noexcept;
-  LIBATAPP_MACRO_API bool is_connection_handle_ready(atbus::bus_id_t target_bus_id) const noexcept;
-  LIBATAPP_MACRO_API bool has_lost_topology_flag(atbus::bus_id_t target_bus_id) const noexcept;
-  LIBATAPP_MACRO_API uint32_t get_connection_handle_reconnect_retry_times(atbus::bus_id_t target_bus_id) const noexcept;
-  LIBATAPP_MACRO_API void set_handle_ready_by_bus_id(atbus::bus_id_t target_bus_id);
-  LIBATAPP_MACRO_API void set_handle_unready_by_bus_id(atbus::bus_id_t target_bus_id);
-
-  struct connection_handle_debug_info {
-    bool exists = false;
-    uint32_t flags = 0;
-    uint32_t reconnect_retry_times = 0;
-    std::chrono::system_clock::time_point pending_timer_timeout = std::chrono::system_clock::from_time_t(0);
-    std::chrono::system_clock::time_point lost_topology_timeout = std::chrono::system_clock::from_time_t(0);
-    std::chrono::system_clock::time_point reconnect_next_timepoint = std::chrono::system_clock::from_time_t(0);
-    bool timer_handle_expired = true;
-    atbus::bus_id_t proxy_bus_id = 0;
-    size_t proxy_for_count = 0;
-    int32_t last_update_timer_error = 0;
-  };
-  LIBATAPP_MACRO_API connection_handle_debug_info
-  get_connection_handle_debug_info(atbus::bus_id_t target_bus_id) const noexcept;
-#endif
-
   using atapp_connector_impl::on_receive_forward_response;
   LIBATAPP_MACRO_API void on_receive_forward_response(app_id_t direct_source_id, uint64_t app_id, int32_t type,
                                                       uint64_t msg_sequence, int32_t error_code,
@@ -93,12 +68,44 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
  private:
   friend class app;
+
+#if !defined(NDEBUG)
+  friend class test_access;
+  LIBATAPP_MACRO_API atbus::bus_id_t test_get_connection_handle_proxy_bus_id(
+      atbus::bus_id_t target_bus_id) const noexcept;
+  LIBATAPP_MACRO_API bool test_has_connection_handle(atbus::bus_id_t target_bus_id) const noexcept;
+  LIBATAPP_MACRO_API bool test_is_connection_handle_ready(atbus::bus_id_t target_bus_id) const noexcept;
+  LIBATAPP_MACRO_API bool test_has_lost_topology_flag(atbus::bus_id_t target_bus_id) const noexcept;
+  LIBATAPP_MACRO_API uint32_t
+  test_get_connection_handle_reconnect_retry_times(atbus::bus_id_t target_bus_id) const noexcept;
+  LIBATAPP_MACRO_API void test_set_handle_ready_by_bus_id(atbus::bus_id_t target_bus_id);
+  LIBATAPP_MACRO_API void test_set_handle_unready_by_bus_id(atbus::bus_id_t target_bus_id);
+
+  struct ATFW_UTIL_SYMBOL_VISIBLE test_connection_handle_debug_info {
+    bool exists = false;
+    uint32_t flags = 0;
+    uint32_t reconnect_retry_times = 0;
+    std::chrono::system_clock::time_point pending_timer_timeout = std::chrono::system_clock::from_time_t(0);
+    std::chrono::system_clock::time_point lost_topology_timeout = std::chrono::system_clock::from_time_t(0);
+    std::chrono::system_clock::time_point reconnect_next_timepoint = std::chrono::system_clock::from_time_t(0);
+    jiffies_timer_watcher_t timer_handle;
+    atbus::bus_id_t proxy_bus_id = 0;
+    size_t proxy_for_count = 0;
+    int32_t last_update_timer_error = 0;
+  };
+  LIBATAPP_MACRO_API test_connection_handle_debug_info
+  test_get_connection_handle_debug_info(atbus::bus_id_t target_bus_id) const noexcept;
+#endif
+
   static atfw::util::nostd::nonnull<atbus_connection_handle_ptr_t> create_connection_handle(
       atbus::bus_id_t bus_id, atbus::bus_id_t topology_upstream_bus_id, const atapp_connection_handle::ptr_t &handle);
   atfw::util::nostd::nonnull<atbus_connection_handle_ptr_t> mutable_connection_handle(
       atbus::bus_id_t bus_id, const atapp_connection_handle::ptr_t &handle);
 
   static bool need_keep_handle(const atbus_connection_handle_data &handle_data) noexcept;
+  bool has_downstream(const atapp_endpoint &endpoint) const noexcept;
+  bool check_handle_leak(const atbus_connection_handle_ptr_t &handle, bool odd);
+  void release_leaked_handle(atbus_connection_handle_ptr_t handle, bool odd);
 
   int on_update_endpoint(const atbus::node &n, const atbus::endpoint *ep, int res);
   int on_add_endpoint(const atbus::node &n, atbus::endpoint *ep, int res);
@@ -119,10 +126,11 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   void update_timer(const atbus_connection_handle_ptr_t &handle, atfw::util::time::time_utility::raw_time_t timeout);
   void remove_timer(const atbus_connection_handle_ptr_t &handle);
 
+  void ensure_reconnect_timer(const atbus_connection_handle_ptr_t &handle);
   bool setup_reconnect_timer(const handle_map_t::iterator &iter,
                              std::chrono::system_clock::time_point previous_timeout);
 
-  int32_t try_direct_reconnect(const atbus_connection_handle_ptr_t &handle, bool scheduled = false);
+  int32_t try_direct_reconnect(const atbus_connection_handle_ptr_t &handle, bool should_scheduled = false);
 
   int32_t try_connect_to(const etcd_discovery_node &discovery, const atapp_connection_handle::ptr_t &handle,
                          bool allow_proxy, const atbus_connection_handle_data *scheduled_handle = nullptr);

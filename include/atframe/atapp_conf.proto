@@ -324,6 +324,10 @@ message atapp_timer {
       [(atapp.protocol.CONFIGURE) = { default_value: "1s" min_value: "1ms" }];
   int32 reserve_permille = 9 [(atapp.protocol.CONFIGURE) = { default_value: "10" min_value: "1" }];
   google.protobuf.Duration endpoint_gc_timeout = 10 [(atapp.protocol.CONFIGURE) = { default_value: "60s" }];
+  google.protobuf.Duration endpoint_leak_check_interval = 11 [(atapp.protocol.CONFIGURE) = { default_value: "30m" }];
+  uint32 endpoint_leak_check_batch_size = 12 [(atapp.protocol.CONFIGURE) = { default_value: "30" }];
+  google.protobuf.Duration endpoint_leak_check_batch_timeout = 13
+      [(atapp.protocol.CONFIGURE) = { default_value: "16ms" }];
 }
 
 message atapp_log_level_range {

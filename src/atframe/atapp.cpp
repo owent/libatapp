@@ -39,6 +39,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <list>
 #include <sstream>
@@ -1423,6 +1424,10 @@ LIBATAPP_MACRO_API int app::tick() {
     atfw::util::time::time_utility::update();
   } while (active_count > 0 && tick_timer_.last_tick_timepoint < end_tp);
 
+  if (!is_closing()) {
+    check_endpoint_leaks();
+  }
+
   ev_loop_t *loop = get_evloop();
   // if is stoping, quit loop every tick
   if (nullptr != loop) {
@@ -2525,7 +2530,7 @@ LIBATAPP_MACRO_API bool app::add_endpoint_waker(atfw::util::time::time_utility::
 
   atapp_endpoint *ep_ptr = ep_watcher.lock().get();
   endpoint_waker_[std::pair<atfw::util::time::time_utility::raw_time_t, atapp_endpoint *>(wakeup_time, ep_ptr)] =
-      ep_watcher;
+      endpoint_waker_t{ep_watcher, false};
   if (previous_time > wakeup_time) {
     endpoint_waker_.erase(
         std::pair<atfw::util::time::time_utility::raw_time_t, atapp_endpoint *>(previous_time, ep_ptr));
@@ -2646,10 +2651,15 @@ atapp_endpoint::ptr_t app::index_endpoint(const atapp::protocol::atapp_discovery
   if (create && id != 0 && !name.empty()) {
     auto current = get_discovery_node_by_name(name);
     if (current && current->get_discovery_info().id() != 0 && current->get_discovery_info().id() != id) {
+      atapp_endpoint::internal_accessor::defer_replaced_endpoint(*ret);
       return ret;
     }
   }
   if (by_name != endpoint_index_by_name_.end()) {
+    // 同名替换时旧 ID 可能收不到 DELETE，给其他 watcher 的增量更新留一个 GC 周期。
+    if (by_name->second != ret && by_name->second->get_id() != 0) {
+      atapp_endpoint::internal_accessor::defer_replaced_endpoint(*by_name->second);
+    }
     if (ret != nullptr) {
       by_name->second = ret;
     } else {
@@ -2796,6 +2806,7 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
 LIBATAPP_MACRO_API atapp_endpoint *app::get_endpoint(uint64_t by_id) {
   endpoint_index_by_id_t::iterator iter_id = endpoint_index_by_id_.find(by_id);
   if (iter_id != endpoint_index_by_id_.end()) {
+    atapp_endpoint::internal_accessor::touch(*iter_id->second);
     return iter_id->second.get();
   }
 
@@ -2805,6 +2816,7 @@ LIBATAPP_MACRO_API atapp_endpoint *app::get_endpoint(uint64_t by_id) {
 LIBATAPP_MACRO_API const atapp_endpoint *app::get_endpoint(uint64_t by_id) const noexcept {
   endpoint_index_by_id_t::const_iterator iter_id = endpoint_index_by_id_.find(by_id);
   if (iter_id != endpoint_index_by_id_.end()) {
+    atapp_endpoint::internal_accessor::touch(*iter_id->second);
     return iter_id->second.get();
   }
 
@@ -2814,6 +2826,7 @@ LIBATAPP_MACRO_API const atapp_endpoint *app::get_endpoint(uint64_t by_id) const
 LIBATAPP_MACRO_API atapp_endpoint *app::get_endpoint(const std::string &by_name) {
   endpoint_index_by_name_t::iterator iter_name = endpoint_index_by_name_.find(by_name);
   if (iter_name != endpoint_index_by_name_.end()) {
+    atapp_endpoint::internal_accessor::touch(*iter_name->second);
     return iter_name->second.get();
   }
 
@@ -2823,6 +2836,7 @@ LIBATAPP_MACRO_API atapp_endpoint *app::get_endpoint(const std::string &by_name)
 LIBATAPP_MACRO_API const atapp_endpoint *app::get_endpoint(const std::string &by_name) const noexcept {
   endpoint_index_by_name_t::const_iterator iter_name = endpoint_index_by_name_.find(by_name);
   if (iter_name != endpoint_index_by_name_.end()) {
+    atapp_endpoint::internal_accessor::touch(*iter_name->second);
     return iter_name->second.get();
   }
 
@@ -2958,7 +2972,7 @@ LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t app::get_sys_now()
   return atfw::util::time::time_utility::sys_now() + atapp_get_sys_now_offset();
 }
 
-LIBATAPP_MACRO_API void app::set_sys_now(atfw::util::time::time_utility::raw_time_t tp) noexcept {
+LIBATAPP_MACRO_API void app::test_set_sys_now(atfw::util::time::time_utility::raw_time_t tp) noexcept {
   atfw::util::time::time_utility::update();
   atapp_get_sys_now_offset() = tp - atfw::util::time::time_utility::sys_now();
 }
@@ -3118,6 +3132,16 @@ int app::apply_configure() {
 
   // timer configure
   {
+    const auto old_interval = endpoint_check_.interval;
+    protobuf_to_chrono_set_duration(endpoint_check_.interval, conf_.origin.timer().endpoint_leak_check_interval());
+    if (endpoint_check_.interval <= std::chrono::steady_clock::duration::zero()) {
+      endpoint_check_.interval = endpoint_check_t::default_interval();
+    }
+    // 重载时保留已等待的时间，正在分帧巡检时只调整下一轮间隔。
+    if (endpoint_check_.phase == endpoint_check_t::kById && endpoint_check_.bucket_count == 0) {
+      endpoint_check_.next += endpoint_check_.interval - old_interval;
+    }
+
     conf_.timer_tick_interval = std::chrono::duration_cast<std::chrono::system_clock::duration>(
         std::chrono::seconds(conf_.origin.timer().tick_interval().seconds()));
     conf_.timer_tick_interval += std::chrono::duration_cast<std::chrono::system_clock::duration>(
@@ -3388,6 +3412,125 @@ void app::process_signal(int signo) {
   }
 }
 
+void app::check_endpoint_leaks() {
+  auto &scan = endpoint_check_;
+  const auto now = std::chrono::steady_clock::now();
+  if (now < scan.next) {
+    return;
+  }
+
+  // 每个外层 tick 只做一批。清理可能同步触发用户回调，调用前记下下一项的键。
+  const auto configured_batch_size = conf_.origin.timer().endpoint_leak_check_batch_size();
+  const size_t batch_size = configured_batch_size > 0 ? configured_batch_size : 30;
+  std::chrono::steady_clock::duration batch_timeout;
+  protobuf_to_chrono_set_duration(batch_timeout, conf_.origin.timer().endpoint_leak_check_batch_timeout());
+  if (batch_timeout <= std::chrono::steady_clock::duration::zero()) {
+    batch_timeout = std::chrono::milliseconds(16);
+  }
+
+  size_t remaining = batch_size;
+  auto can_continue = [&]() {
+    return remaining > 0 && !is_closing() &&
+           (remaining == batch_size || std::chrono::steady_clock::now() - now < batch_timeout);
+  };
+
+  auto scan_index = [&](const auto &index, auto &cursor, auto check, auto release) {
+    // 扩容或游标被删除时从头扫描，同一轮的标记不会触发释放。
+    auto resume = [&]() {
+      auto iter = scan.bucket_count == index.bucket_count() ? index.find(cursor) : index.begin();
+      scan.bucket_count = index.bucket_count();
+      return iter == index.end() ? index.begin() : iter;
+    };
+    auto iter = resume();
+    while (iter != index.end()) {
+      if (!can_continue()) {
+        cursor = iter->first;
+        return false;
+      }
+      --remaining;
+      if (!check(iter->second)) {
+        ++iter;
+        continue;
+      }
+      // 日志和释放回调都可能修改索引，不能跨回调使用迭代器。
+      auto next = std::next(iter);
+      const bool last = next == index.end();
+      if (!last) {
+        cursor = next->first;
+      }
+      release(iter->second);
+      if (last) {
+        break;
+      }
+      iter = resume();
+    }
+    scan.bucket_count = 0;
+    return true;
+  };
+
+  auto check_endpoint = [&](const atapp_endpoint::ptr_t &ep) {
+    if (!ep) {
+      return false;
+    }
+    const bool has_downstream = atapp_endpoint::internal_accessor::is_replaced(*ep) && atbus_connector_ &&
+                                atbus_connector_->has_downstream(*ep);
+    return atapp_endpoint::internal_accessor::check_leak(*ep, scan.odd, has_downstream);
+  };
+
+  if (scan.phase == endpoint_check_t::kById) {
+    if (!scan_index(endpoint_index_by_id_, scan.id, check_endpoint,
+                    atapp_endpoint::internal_accessor::release_leaked)) {
+      return;
+    }
+    scan.id = 0;
+    scan.phase = endpoint_check_t::kByName;
+  }
+
+  if (scan.phase == endpoint_check_t::kByName) {
+    if (!scan_index(endpoint_index_by_name_, scan.name, check_endpoint,
+                    atapp_endpoint::internal_accessor::release_leaked)) {
+      return;
+    }
+    scan.name.clear();
+    scan.phase = endpoint_check_t::kHandles;
+  }
+
+  if (scan.phase == endpoint_check_t::kHandles) {
+    auto check = [&](const auto &handle) { return atbus_connector_->check_handle_leak(handle, scan.odd); };
+    auto release = [&](const auto &handle) { atbus_connector_->release_leaked_handle(handle, scan.odd); };
+    if (atbus_connector_ && !scan_index(atbus_connector_->handles_, scan.id, check, release)) {
+      return;
+    }
+    scan.id = 0;
+    scan.phase = endpoint_check_t::kWakers;
+  }
+
+  for (auto iter = endpoint_waker_.upper_bound(scan.waker); iter != endpoint_waker_.end();) {
+    if (!can_continue()) {
+      return;
+    }
+    --remaining;
+    scan.waker = iter->first;
+    auto &record = iter->second;
+    auto ep = record.endpoint.lock();
+    const bool orphan = !ep || atapp_endpoint::internal_accessor::is_closing(*ep);
+    if (orphan && record.suspect) {
+      iter = endpoint_waker_.erase(iter);
+      FWLOGWARNING("atapp {:#x} release orphan endpoint waker {} at {:%F %T}", get_app_id(),
+                   reinterpret_cast<const void *>(scan.waker.second), scan.waker.first);
+    } else {
+      record.suspect = orphan;
+      ++iter;
+    }
+  }
+
+  scan.waker = {std::chrono::system_clock::from_time_t(0), nullptr};
+  scan.phase = endpoint_check_t::kById;
+  scan.odd = !scan.odd;
+  // 从本轮结束计时，避免分帧或长时间停顿后连续判定。
+  scan.next = std::chrono::steady_clock::now() + scan.interval;
+}
+
 int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_time_t &end_tick) {
   int32_t ret = 0;
   bool more_messages = true;
@@ -3396,7 +3539,10 @@ int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_t
     first_round = false;
     int32_t round_res = 0;
     if (!endpoint_waker_.empty() && endpoint_waker_.begin()->first.first <= tick_timer_.last_tick_timepoint) {
-      atapp_endpoint::ptr_t ep = endpoint_waker_.begin()->second.lock();
+      atapp_endpoint::ptr_t ep = endpoint_waker_.begin()->second.endpoint.lock();
+      if (ep) {
+        atapp_endpoint::internal_accessor::consume_waker(*ep, endpoint_waker_.begin()->first.first);
+      }
       endpoint_waker_.erase(endpoint_waker_.begin());
       ++stats_.endpoint_wake_count;
 
@@ -3409,12 +3555,19 @@ int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_t
         }
 
         // Delay recycle
-        if (!ep->has_connection_handle() && 0 == ep->get_pending_message_count() &&
-            !atapp_endpoint::internal_accessor::is_closing(*ep)) {
-          if (tick_timer_.last_tick_timepoint >= ep->get_gc_timepoint()) {
-            remove_endpoint(ep);
-          } else {
+        if ((!ep->has_connection_handle() || atapp_endpoint::internal_accessor::is_replaced(*ep)) &&
+            0 == ep->get_pending_message_count() && !atapp_endpoint::internal_accessor::is_closing(*ep)) {
+          if (tick_timer_.last_tick_timepoint < ep->get_gc_timepoint()) {
             ep->add_waker(ep->get_gc_timepoint());
+          } else if (atbus_connector_ && atbus_connector_->has_downstream(*ep)) {
+            // 同名替换不应中断其他端点仍在使用的代理链。
+            atapp_endpoint::internal_accessor::defer_replaced_endpoint(*ep);
+          } else {
+            if (atapp_endpoint::internal_accessor::is_replaced(*ep)) {
+              FWLOGINFO("atapp {:#x} release idle endpoint {:#x}({}) after name replacement", get_app_id(),
+                        ep->get_id(), ep->get_name());
+            }
+            remove_endpoint(ep);
           }
         }
       }
@@ -3898,7 +4051,13 @@ void app::parse_yaml_log_categories_into(atapp::protocol::atapp_log &dst, const 
 }
 
 LIBATAPP_MACRO_API int app::trigger_event_on_forward_request(const message_sender_t &source, const message_t &msg) {
+  if (source.remote != nullptr && atapp_endpoint::internal_accessor::is_replaced(*source.remote)) {
+    atapp_endpoint::internal_accessor::defer_replaced_endpoint(*source.remote);
+  }
   if (evt_on_forward_request_) {
+    if (source.remote != nullptr) {
+      atapp_endpoint::internal_accessor::touch(*source.remote);
+    }
     return evt_on_forward_request_(std::ref(*this), source, msg);
   }
 
@@ -3908,6 +4067,9 @@ LIBATAPP_MACRO_API int app::trigger_event_on_forward_request(const message_sende
 LIBATAPP_MACRO_API int app::trigger_event_on_forward_response(const message_sender_t &source, const message_t &msg,
                                                               int32_t error_code) {
   if (evt_on_forward_response_) {
+    if (source.remote != nullptr) {
+      atapp_endpoint::internal_accessor::touch(*source.remote);
+    }
     return evt_on_forward_response_(std::ref(*this), source, msg, error_code);
   }
 
@@ -5201,6 +5363,9 @@ int app::bus_evt_callback_on_forward_response(const atbus::node &, const atbus::
   sender.remote = get_endpoint(from_id);
   if (nullptr != sender.remote) {
     sender.name = sender.remote->get_name();
+    if (atapp_endpoint::internal_accessor::is_replaced(*sender.remote)) {
+      atapp_endpoint::internal_accessor::defer_replaced_endpoint(*sender.remote);
+    }
   }
 
   trigger_event_on_forward_response(sender, message, head->result_code());

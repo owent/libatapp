@@ -591,7 +591,6 @@ class app {
 
 #if !defined(NDEBUG)
   static LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t get_sys_now() noexcept;
-  static LIBATAPP_MACRO_API void set_sys_now(atfw::util::time::time_utility::raw_time_t tp) noexcept;
 #else
   ATFW_UTIL_FORCEINLINE static atfw::util::time::time_utility::raw_time_t get_sys_now() noexcept {
     return atfw::util::time::time_utility::sys_now();
@@ -599,6 +598,11 @@ class app {
 #endif
 
  private:
+#if !defined(NDEBUG)
+  friend class test_access;
+  static LIBATAPP_MACRO_API void test_set_sys_now(atfw::util::time::time_utility::raw_time_t tp) noexcept;
+#endif
+
   static void ev_stop_timeout(uv_timer_t *handle);
 
   bool set_flag(flag_t f, bool v);
@@ -728,6 +732,7 @@ class app {
   int32_t process_internal_events(const atfw::util::time::time_utility::raw_time_t &end_tick);
 
   int32_t process_custom_timers();
+  void check_endpoint_leaks();
 
   atapp_endpoint::ptr_t auto_mutable_self_endpoint();
   atapp_endpoint::ptr_t index_endpoint(const atapp::protocol::atapp_discovery &info, bool create);
@@ -829,8 +834,28 @@ class app {
   friend class atapp_endpoint::internal_accessor;
   endpoint_index_by_id_t endpoint_index_by_id_;
   endpoint_index_by_name_t endpoint_index_by_name_;
-  std::map<std::pair<atfw::util::time::time_utility::raw_time_t, atapp_endpoint *>, atapp_endpoint::weak_ptr_t>
-      endpoint_waker_;
+  using endpoint_waker_key_t = std::pair<atfw::util::time::time_utility::raw_time_t, atapp_endpoint *>;
+  struct endpoint_waker_t {
+    atapp_endpoint::weak_ptr_t endpoint;
+    bool suspect = false;
+  };
+  std::map<endpoint_waker_key_t, endpoint_waker_t> endpoint_waker_;
+
+  // 跨帧只保留键，避免索引扩容、解绑和回调使迭代器失效。
+  struct endpoint_check_t {
+    static constexpr std::chrono::minutes default_interval() noexcept { return std::chrono::minutes(30); }
+    std::chrono::steady_clock::duration interval = default_interval();
+    std::chrono::steady_clock::time_point next = std::chrono::steady_clock::now() + interval;
+    enum { kById, kByName, kHandles, kWakers } phase = kById;
+    bool odd = false;
+    size_t bucket_count = 0;
+    uint64_t id = 0;
+    std::string name;
+    endpoint_waker_key_t waker{std::chrono::system_clock::from_time_t(0), nullptr};
+  } endpoint_check_;
+#if !defined(NDEBUG)
+  friend struct endpoint_check_test;
+#endif
 
   // inner connectors
   mutable std::recursive_mutex connectors_lock_;

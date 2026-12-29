@@ -27,9 +27,9 @@ It is not needed merely to run a known test command. For etcd/discovery-specific
 
 ## Drive time and I/O deterministically
 
-- Use `atframework::atapp::app::set_sys_now(...)` only in Debug builds (`!NDEBUG`), where the current header exposes it,
-  and only when timer behavior is the subject. It changes process-global app time: keep affected cases serial, avoid
-  cross-app interference, and restore the real project clock on every exit path.
+- In Debug builds (`!NDEBUG`), use `atapp::test_access` from `test/case/atapp_test_access.h` to inspect atbus handles
+  or simulate readiness changes. Use `atapp::test_access::set_sys_now(...)` only to test timers. It changes time for
+  all apps in the process. Run affected cases serially and restore the project clock on every exit path.
 - Advance mock time and call the relevant `tick()`/event pump until a named state transition occurs. Do not use a fixed
   sleep, real elapsed time, CPU/network jitter, or a precise number of pump iterations as the oracle.
 - When real loopback I/O is the subject, use the nearest predicate-driven event-loop helper. A short yield/sleep may let

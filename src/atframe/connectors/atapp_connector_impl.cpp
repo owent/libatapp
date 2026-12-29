@@ -58,22 +58,10 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_connector_bind_helper::reset_for_ret
 LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::unbind(atapp_connection_handle &handle,
                                                                          atapp_endpoint &endpoint) {
   if (endpoint.refer_connections_.erase(&handle) > 0) {
-    if (endpoint.refer_connections_.empty()) {
-      endpoint.gc_timepoint_ = endpoint.owner_->get_next_tick_time();
-      const auto &endpoint_gc_timeout = endpoint.owner_->get_origin_configure().timer().endpoint_gc_timeout();
-
-      if (endpoint_gc_timeout.seconds() < 0) {
-        endpoint.gc_timepoint_ +=
-            std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(60));
-      } else {
-        endpoint.gc_timepoint_ += std::chrono::duration_cast<std::chrono::system_clock::duration>(
-            std::chrono::seconds(endpoint_gc_timeout.seconds()));
-        endpoint.gc_timepoint_ += std::chrono::duration_cast<std::chrono::system_clock::duration>(
-            std::chrono::nanoseconds(endpoint_gc_timeout.nanos()));
-      }
-      if (nullptr != endpoint.owner_) {
-        endpoint.add_waker(endpoint.gc_timepoint_);
-      }
+    atapp_endpoint::internal_accessor::touch(endpoint);
+    if (endpoint.refer_connections_.empty() && (endpoint.flags_ & atapp_endpoint::kClosing) == 0) {
+      endpoint.reset_gc_timepoint(endpoint.owner_->get_next_tick_time());
+      endpoint.add_waker(endpoint.gc_timepoint_);
     }
   }
   if (handle.endpiont_ == &endpoint) {
@@ -86,16 +74,18 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::unbind(atapp_c
 
 LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::bind(atapp_connection_handle &handle,
                                                                        atapp_endpoint &endpoint) {
-  if (handle.endpiont_ == &endpoint) {
+  if (handle.endpiont_ == &endpoint || handle.is_closing()) {
     return;
   }
 
-  if (nullptr != handle.endpiont_) {
-    unbind(handle, *handle.endpiont_);
-  }
-
+  // 先切换归属。旧端点只摘除关联和安排 GC，不能关闭仍在使用的连接。
+  auto *previous = handle.endpiont_;
+  atapp_endpoint::internal_accessor::touch(endpoint);
   handle.endpiont_ = &endpoint;
   endpoint.refer_connections_.insert(&handle);
+  if (previous != nullptr) {
+    unbind(handle, *previous);
+  }
 
   if (handle.is_ready()) {
     app *owner = endpoint.get_owner();
@@ -228,14 +218,7 @@ LIBATAPP_MACRO_API void atapp_connector_impl::register_protocol(const std::strin
 
 LIBATAPP_MACRO_API void atapp_connector_impl::cleanup() {
   while (!handles_.empty()) {
-    handle_set_t handles;
-    handles.swap(handles_);
-
-    for (handle_set_t::const_iterator iter = handles.begin(); iter != handles.end(); ++iter) {
-      if (*iter != nullptr) {
-        atapp_connector_bind_helper::unbind(**iter, *this);
-      }
-    }
+    atapp_connector_bind_helper::unbind(**handles_.begin(), *this);
   }
 }
 

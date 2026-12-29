@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "atapp_test_access.h"
 #include "frame/test_macros.h"
 
 namespace {
@@ -209,18 +210,18 @@ CASE_TEST(atapp_discovery_reconnect, remove_idle_proxy_waiting_for_discovery) {
   target->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
   discovery.add_node(target);
   CASE_EXPECT_TRUE(local.mutable_endpoint(target) != nullptr);
-  CASE_EXPECT_EQ(proxy_id, connector->get_connection_handle_proxy_bus_id(target_id));
-  auto waiting = connector->get_connection_handle_debug_info(proxy_id);
+  CASE_EXPECT_EQ(proxy_id, atapp::test_access::proxy_bus_id(connector, target_id));
+  auto waiting = atapp::test_access::handle_info(connector, proxy_id);
   CASE_EXPECT_EQ(1u, waiting.proxy_for_count);
   CASE_EXPECT_NE(0u, waiting.flags & kAtbusHandleFlagWaitForDiscoveryToConnect);
-  CASE_EXPECT_FALSE(waiting.timer_handle_expired);
+  CASE_EXPECT_FALSE(waiting.timer_handle.expired());
   CASE_EXPECT_EQ(1u, waiting.reconnect_retry_times);
   CASE_EXPECT_TRUE(bus->get_endpoint(proxy_id) == nullptr);
-  if (!waiting.exists || waiting.timer_handle_expired) return;
+  if (!waiting.exists || waiting.timer_handle.expired()) return;
 
   local.remove_endpoint(target_id);
-  CASE_EXPECT_FALSE(connector->has_connection_handle(target_id));
-  CASE_EXPECT_FALSE(connector->has_connection_handle(proxy_id));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, target_id));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, proxy_id));
 
   // Neither late discovery nor the original deadline may revive an unused route.
   auto proxy = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
@@ -230,10 +231,10 @@ CASE_TEST(atapp_discovery_reconnect, remove_idle_proxy_waiting_for_discovery) {
   proxy->copy_from(info, atapp::etcd_discovery_node::node_version(), 0);
   discovery.add_node(proxy);
   connector->on_discovery_event(atapp::etcd_discovery_action_t::kPut, proxy);
-  auto restore = gsl::finally([]() { atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now()); });
-  atapp::app::set_sys_now(waiting.reconnect_next_timepoint);
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  atapp::test_access::set_sys_now(waiting.reconnect_next_timepoint);
   local.tick();
-  CASE_EXPECT_FALSE(connector->has_connection_handle(proxy_id));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, proxy_id));
   CASE_EXPECT_EQ(0u, bus->get_connection_timer_size());
 }
 #endif
@@ -245,8 +246,8 @@ CASE_TEST(atapp_discovery_reconnect, remove_idle_proxy_waiting_for_discovery) {
 // ============================================================
 CASE_TEST(atapp_discovery_reconnect, discovery_delete_then_put_reconnect) {
 #if defined(NDEBUG)
-  CASE_MSG_INFO() << CASE_MSG_FCOLOR(YELLOW)
-                  << "get_connection_handle_debug_info() only available in Debug builds, skip" << '\n';
+  CASE_MSG_INFO() << CASE_MSG_FCOLOR(YELLOW) << "test_access::handle_info() only available in Debug builds, skip"
+                  << '\n';
   return;
 #else
   reset_disc_test_context();
@@ -302,10 +303,10 @@ CASE_TEST(atapp_discovery_reconnect, discovery_delete_then_put_reconnect) {
   if (!n1_conn) return;
 
   // Verify handle is ready before topology change
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
 
   // Verify kWaitForDiscoveryToConnect is NOT set in the initial state
-  auto dbg_initial = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg_initial = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg_initial.exists);
   CASE_EXPECT_EQ(0, dbg_initial.flags & kAtbusHandleFlagWaitForDiscoveryToConnect);
   CASE_MSG_INFO() << "E.1: initial flags=0x" << std::hex << dbg_initial.flags << std::dec << '\n';
@@ -327,7 +328,7 @@ CASE_TEST(atapp_discovery_reconnect, discovery_delete_then_put_reconnect) {
   n1_conn->update_topology_peer(node2.get_app_id(), 0, nullptr);
 
   // Verify kWaitForDiscoveryToConnect IS set
-  auto dbg_after_waiting = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg_after_waiting = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg_after_waiting.exists);
   CASE_EXPECT_NE(0, dbg_after_waiting.flags & kAtbusHandleFlagWaitForDiscoveryToConnect);
   CASE_MSG_INFO() << "E.1: flags after waiting=0x" << std::hex << dbg_after_waiting.flags << std::dec << '\n';
@@ -338,7 +339,7 @@ CASE_TEST(atapp_discovery_reconnect, discovery_delete_then_put_reconnect) {
   n1_conn->on_discovery_event(atframework::atapp::etcd_discovery_action_t::kPut, n2_disc);
 
   // Verify kWaitForDiscoveryToConnect IS cleared after kPut
-  auto dbg_after_put = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg_after_put = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg_after_put.exists);
   CASE_EXPECT_EQ(0, dbg_after_put.flags & kAtbusHandleFlagWaitForDiscoveryToConnect);
   CASE_MSG_INFO() << "E.1: flags after put=0x" << std::hex << dbg_after_put.flags << std::dec << '\n';
@@ -420,19 +421,19 @@ CASE_TEST(atapp_discovery_reconnect, discovery_missing_reconnect_count_accumulat
   CASE_EXPECT_TRUE(n1_conn != nullptr);
   if (!n1_conn) return;
 
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
 
   // Remove node2 discovery from node1 so reconnect can't find it
   node1.get_service_discovery_module()->get_global_discovery().remove_node(n2_disc);
 
   // Force handle into non-ready state using debug setter — this also starts reconnect timer
-  // (set_handle_unready_by_bus_id calls set_handle_unready + setup_reconnect_timer)
-  n1_conn->set_handle_unready_by_bus_id(node2.get_app_id());
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  // (test_access::set_unready calls set_handle_unready + setup_reconnect_timer)
+  atapp::test_access::set_unready(n1_conn, node2.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
 
-  auto dbg0 = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg0 = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg0.exists);
-  // set_handle_unready_by_bus_id calls setup_reconnect_timer which increments retry_times from 0→1
+  // test_access::set_unready calls setup_reconnect_timer which increments retry_times from 0→1
   CASE_MSG_INFO() << "E.2: initial retry_times=" << dbg0.reconnect_retry_times << '\n';
 
   // Sync jiffies timer
@@ -446,9 +447,9 @@ CASE_TEST(atapp_discovery_reconnect, discovery_missing_reconnect_count_accumulat
   bool handle_removed = false;
 
   for (int i = 1; i <= 100; ++i) {
-    atframework::atapp::app::set_sys_now(now + std::chrono::seconds(i));
+    atframework::atapp::test_access::set_sys_now(now + std::chrono::seconds(i));
     node1.tick();
-    if (!n1_conn->has_connection_handle(node2.get_app_id())) {
+    if (!atapp::test_access::has_handle(n1_conn, node2.get_app_id())) {
       handle_removed = true;
       CASE_MSG_INFO() << "E.2: handle removed after " << i << "s" << '\n';
       break;
@@ -458,7 +459,7 @@ CASE_TEST(atapp_discovery_reconnect, discovery_missing_reconnect_count_accumulat
   CASE_EXPECT_TRUE(handle_removed);
 
   // Restore system time
-  atframework::atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  atframework::atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
 #endif
 }
 
@@ -516,24 +517,24 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_exponential_backoff) {
   CASE_EXPECT_TRUE(n1_conn != nullptr);
   if (!n1_conn) return;
 
-  CASE_EXPECT_TRUE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
 
   // Remove node2 discovery so reconnects will fail
   node1.get_service_discovery_module()->get_global_discovery().remove_node(n2_disc);
 
-  // Capture now BEFORE set_handle_unready_by_bus_id
+  // Capture now BEFORE test_access::set_unready
   auto now = atframework::atapp::app::get_sys_now();
   auto epoch = std::chrono::system_clock::from_time_t(0);
 
   // Force handle into non-ready state — starts reconnect timer
-  n1_conn->set_handle_unready_by_bus_id(node2.get_app_id());
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  atapp::test_access::set_unready(n1_conn, node2.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
   node1.tick();
 
   // Config: start_interval=2s, max_interval=8s, max_try_times=8
   // Backoff: interval = min(start_interval * 2^retry_count, max_interval)
   // retry 0→1: 2s, retry 1→2: 4s, retry 2→3: 8s (=max), retry 3→4: 8s (capped), ...
-  auto dbg = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg.exists);
   auto rnt = dbg.reconnect_next_timepoint;
   CASE_EXPECT_NE(epoch, rnt);
@@ -552,15 +553,15 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_exponential_backoff) {
     auto prev_rnt = rnt;
 
     // Advance to just past the reconnect timepoint
-    atframework::atapp::app::set_sys_now(prev_rnt + std::chrono::milliseconds(100));
+    atframework::atapp::test_access::set_sys_now(prev_rnt + std::chrono::milliseconds(100));
     node1.tick();
 
-    if (!n1_conn->has_connection_handle(node2.get_app_id())) {
+    if (!atapp::test_access::has_handle(n1_conn, node2.get_app_id())) {
       CASE_MSG_INFO() << "E.3: handle removed at round " << round << '\n';
       break;
     }
 
-    dbg = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+    dbg = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
     if (!dbg.exists || dbg.reconnect_next_timepoint == epoch) break;
     rnt = dbg.reconnect_next_timepoint;
 
@@ -596,17 +597,17 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_exponential_backoff) {
   }
 
   // Handle should have been removed (max_try_times=8)
-  CASE_EXPECT_FALSE(n1_conn->has_connection_handle(node2.get_app_id()));
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, node2.get_app_id()));
 
   // Restore system time
-  atframework::atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  atframework::atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
 #endif
 }
 
 // ============================================================
 // E.4: reconnect_timer_replaced_by_earlier
 // Config: start_interval=30s, lost_topology_timeout=8s
-// set_handle_unready_by_bus_id → FAR timer (30s)
+// test_access::set_unready → FAR timer (30s)
 // remove_topology_peer → update_timer(8s) → REPLACEMENT (8s < 30s)
 // Verify pending_timer_timeout decreases.
 // ============================================================
@@ -661,13 +662,13 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_timer_replaced_by_earlier) {
 
   auto epoch = std::chrono::system_clock::from_time_t(0);
 
-  // Step 1: set_handle_unready_by_bus_id → clears kReady, starts FAR reconnect timer (30s)
-  n1_conn->set_handle_unready_by_bus_id(node2.get_app_id());
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  // Step 1: test_access::set_unready → clears kReady, starts FAR reconnect timer (30s)
+  atapp::test_access::set_unready(n1_conn, node2.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
   node1.tick();
 
   // Record the FAR pending_timer_timeout
-  auto dbg_far = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg_far = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg_far.exists);
   auto far_timeout = dbg_far.pending_timer_timeout;
   CASE_EXPECT_NE(epoch, far_timeout);
@@ -676,10 +677,10 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_timer_replaced_by_earlier) {
   // Step 2: remove_topology_peer → kLostTopology set, update_timer(now+8s)
   // Since 8s < 30s → existing FAR timer is REPLACED by NEAR timer
   n1_conn->remove_topology_peer(node2.get_app_id());
-  CASE_EXPECT_TRUE(n1_conn->has_lost_topology_flag(node2.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::has_lost_topology(n1_conn, node2.get_app_id()));
 
   // Record the NEAR pending_timer_timeout
-  auto dbg_near = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg_near = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg_near.exists);
   auto near_timeout = dbg_near.pending_timer_timeout;
   CASE_EXPECT_NE(epoch, near_timeout);
@@ -698,7 +699,7 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_timer_replaced_by_earlier) {
   CASE_MSG_INFO() << "E.4: near_timeout is +" << near_from_now.count() << "s from now" << '\n';
 
   // Restore system time
-  atframework::atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  atframework::atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
 #endif
 }
 
@@ -758,27 +759,27 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_timer_skip_if_later) {
   if (!n1_conn) return;
 
   // Force handle into non-ready state — starts reconnect timer at now+2s
-  n1_conn->set_handle_unready_by_bus_id(node2.get_app_id());
-  CASE_EXPECT_FALSE(n1_conn->is_connection_handle_ready(node2.get_app_id()));
+  atapp::test_access::set_unready(n1_conn, node2.get_app_id());
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
 
   node1.tick();
 
   // Record the near reconnect timer (now+2s)
-  auto dbg1 = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg1 = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg1.exists);
   auto original_timeout = dbg1.pending_timer_timeout;
   CASE_EXPECT_TRUE(original_timeout != std::chrono::system_clock::from_time_t(0));
-  CASE_EXPECT_FALSE(dbg1.timer_handle_expired);
-  CASE_MSG_INFO() << "E.5: near reconnect timer set, timer_expired=" << dbg1.timer_handle_expired << '\n';
+  CASE_EXPECT_FALSE(dbg1.timer_handle.expired());
+  CASE_MSG_INFO() << "E.5: near reconnect timer set, timer_expired=" << dbg1.timer_handle.expired() << '\n';
 
   // Now remove_topology_peer sets kLostTopology and calls update_timer(now+32s)
   // Since existing timer (now+2s) is EARLIER than new timer (now+32s), update_timer SKIPS
   n1_conn->remove_topology_peer(node2.get_app_id());
-  CASE_EXPECT_TRUE(n1_conn->has_lost_topology_flag(node2.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::has_lost_topology(n1_conn, node2.get_app_id()));
 
   node1.tick();
 
-  auto dbg2 = n1_conn->get_connection_handle_debug_info(node2.get_app_id());
+  auto dbg2 = atapp::test_access::handle_info(n1_conn, node2.get_app_id());
   CASE_EXPECT_TRUE(dbg2.exists);
 
   // The timer should remain at the original (earlier) timeout
@@ -789,6 +790,6 @@ CASE_TEST(atapp_discovery_reconnect, reconnect_timer_skip_if_later) {
   }
 
   // Restore system time
-  atframework::atapp::app::set_sys_now(atfw::util::time::time_utility::sys_now());
+  atframework::atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now());
 #endif
 }

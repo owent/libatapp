@@ -55,9 +55,20 @@ class atapp_endpoint {
   class internal_accessor {
    private:
     friend class app;
+    friend class atapp_endpoint;
+    friend struct atapp_endpoint_bind_helper;
+    static void cancel_waker(atapp_endpoint &endpoint);
     static void close(atapp_endpoint &endpoint);
-    static bool is_closing(const atapp_endpoint &endpoint) noexcept { return (endpoint.flags_ & kClosing) != 0; }
-    static void refresh_discovery(atapp_endpoint &endpoint, const etcd_discovery_node::ptr_t &discovery) {
+    static void touch(atapp_endpoint &endpoint) noexcept;
+    static bool check_leak(atapp_endpoint &endpoint, bool odd, bool has_downstream);
+    static void release_leaked(ptr_t endpoint);
+    static void consume_waker(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t wakeup_time);
+    static inline bool is_closing(const atapp_endpoint &endpoint) noexcept { return (endpoint.flags_ & kClosing) != 0; }
+    static void defer_replaced_endpoint(atapp_endpoint &endpoint);
+    static inline bool is_replaced(const atapp_endpoint &endpoint) noexcept {
+      return (endpoint.flags_ & kReplaced) != 0;
+    }
+    static inline void refresh_discovery(atapp_endpoint &endpoint, const etcd_discovery_node::ptr_t &discovery) {
       endpoint.apply_discovery(discovery, false);
     }
     static bool begin_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t now);
@@ -108,6 +119,8 @@ class atapp_endpoint {
 
  private:
   void reset();
+  inline bool is_busy() const noexcept { return (flags_ & (kClosing | kConnecting | kRetrying)) != 0; }
+  void reset_gc_timepoint(atfw::util::time::time_utility::raw_time_t now);
   void apply_discovery(const etcd_discovery_node::ptr_t &discovery, bool notified) noexcept;
   void notify_pending_messages_changed();
   void cancel_pending_messages();
@@ -117,14 +130,20 @@ class atapp_endpoint {
                                            const atapp::protocol::atapp_metadata *metadata);
 
  private:
-  enum flag_t : uint8_t {
+  enum flag_t : uint16_t {
     kConnecting = 0x01,
     kClosing = 0x02,
     kNotifyOnNextSend = 0x04,
     kNotifyAfterBind = 0x08,
     kRetrying = 0x10,
+    kReplaced = 0x20,
+    kCheckEven = 0x40,
+    kCheckOdd = 0x80,
+    kCheckMask = kCheckEven | kCheckOdd,
+    // 查询或使用端点也算访问它绑定的 atbus 句柄，无需在发送路径查找 handles_。
+    kCheckHandle = 0x100,
   };
-  uint8_t flags_ = 0;
+  uint16_t flags_ = 0;
   app *owner_;
   atfw::util::time::time_utility::raw_time_t nearest_waker_;
   atfw::util::time::time_utility::raw_time_t gc_timepoint_;
@@ -144,8 +163,9 @@ class atapp_endpoint {
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
   size_t pending_message_count_;
 #endif
-  atfw::util::time::time_utility::raw_time_t next_connect_timepoint_{};
+  atfw::util::time::time_utility::raw_time_t next_connect_timepoint_ = std::chrono::system_clock::from_time_t(0);
 
   friend struct atapp_endpoint_bind_helper;
+  friend class atapp_connector_atbus;
 };
 LIBATAPP_MACRO_NAMESPACE_END
