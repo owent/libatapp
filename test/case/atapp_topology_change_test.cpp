@@ -261,6 +261,33 @@ static bool init_passive_root(atapp::app &root) {
   return root.init(nullptr, 4, args, nullptr) == 0;
 }
 
+struct counting_atbus_connector : atapp::atapp_connector_atbus {
+  using atapp_connector_atbus::atapp_connector_atbus;
+  std::vector<size_t> notifications;
+  std::vector<std::string> sent;
+
+  void on_pending_messages_changed(atapp::atapp_endpoint &endpoint) override {
+    notifications.push_back(endpoint.get_pending_message_count());
+    atapp_connector_atbus::on_pending_messages_changed(endpoint);
+  }
+
+  int32_t on_send_forward_request(atapp::atapp_connection_handle *, int32_t, uint64_t *,
+                                  gsl::span<const unsigned char> data,
+                                  const atapp::protocol::atapp_metadata *) override {
+    sent.emplace_back(reinterpret_cast<const char *>(data.data()), data.size());
+    return 0;
+  }
+};
+
+static atapp::atapp_endpoint::ptr_t setup_counting_endpoint(atapp::app &root,
+                                                            std::shared_ptr<counting_atbus_connector> &bus) {
+  if (!init_passive_root(root)) return nullptr;
+  bus = root.add_connector<counting_atbus_connector>();
+  atapp::test_access::set_atbus_connector(root, bus);
+  put_topology_peer(root, 4, root.get_app_id());
+  return root.mutable_endpoint(make_downstream_discovery(4));
+}
+
 static atapp::atapp_endpoint::ptr_t make_handleless_endpoint(atapp::app &root, uint64_t id,
                                                              const char *name = nullptr) {
   atapp::protocol::atapp_discovery info;
@@ -578,7 +605,12 @@ static void check_suspended_proxy_route(bool route_via_middle, bool connect_befo
   }
 }
 
-static void check_enqueue_after_ancestor_move(bool suspended, bool proxy_only, atapp::app_id_t leaf_upstream = 2) {
+enum class ancestor_move { ready, suspended, missing_discovery, retry };
+
+static void check_queue_after_ancestor_move(ancestor_move scenario, bool proxy_only,
+                                            atapp::app_id_t leaf_upstream = 2) {
+  const bool suspended = scenario == ancestor_move::suspended;
+  const bool retry = scenario == ancestor_move::retry;
   reset_topo_test_context();
   atapp::app root, old, middle, leaf;
   auto restore = gsl::finally([&]() {
@@ -604,6 +636,12 @@ static void check_enqueue_after_ancestor_move(bool suspended, bool proxy_only, a
   if (!proxy_only) {
     auto parent = root.mutable_endpoint(root.get_discovery_node_by_id(2));
     CASE_EXPECT_TRUE(parent && parent->has_connection_handle());
+  } else if (scenario == ancestor_move::missing_discovery) {
+    auto discovery = root.get_discovery_node_by_id(2);
+    CASE_EXPECT_TRUE(discovery != nullptr);
+    root.get_service_discovery_module()->get_global_discovery().remove_node(2);
+    root.trigger_event_on_discovery_event(atapp::etcd_discovery_action_t::kDelete, discovery);
+    CASE_EXPECT_TRUE(root.get_discovery_node_by_id(2) == nullptr);
   }
   if (suspended) {
     // The first enqueue must leave the existing backoff intact before retries are exhausted.
@@ -628,17 +666,40 @@ static void check_enqueue_after_ancestor_move(bool suspended, bool proxy_only, a
     if (!ready()) return;
   }
 
+  auto *target = root.get_endpoint(4);
+  CASE_EXPECT_TRUE(target != nullptr);
+  if (!target) return;
+  if (retry) {
+    // Move 7 after the wake is scheduled, before the next tick. Only the first message should fail.
+    atapp::test_access::set_unready(connector, 4);
+    CASE_EXPECT_EQ(0, send_test_message(root, 4, "first"));
+    CASE_EXPECT_EQ(0, send_test_message(root, 4, "old"));
+    CASE_EXPECT_EQ(0, send_test_message(root, 4, "new"));
+    CASE_EXPECT_EQ(3u, target->get_pending_message_count());
+  }
   put_topology_peer(root, 7, 5);
   CASE_EXPECT_EQ(2u, atapp::test_access::proxy_bus_id(connector, 4));
   CASE_EXPECT_EQ(3u, atapp::test_access::proxy_bus_id(connector, 2));
   CASE_EXPECT_EQ(proxy_only, root.get_endpoint(2) == nullptr);
   CASE_EXPECT_EQ(!suspended, atapp::test_access::is_ready(connector, 4));
   CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 5));
-  CASE_EXPECT_EQ(0, send_test_message(root, 4, "new"));
-  auto *target = root.get_endpoint(4);
-  CASE_EXPECT_TRUE(target != nullptr);
-  if (!target) return;
-  CASE_EXPECT_EQ(suspended ? 2u : 1u, target->get_pending_message_count());
+  if (retry) {
+    // A sibling already waits for 5. Rebinding 2 must not restart its backoff.
+    put_topology_peer(root, 6, 5);
+    CASE_EXPECT_TRUE(root.mutable_endpoint(make_downstream_discovery(6)) != nullptr);
+    const auto before = atapp::test_access::handle_info(connector, 5);
+    CASE_EXPECT_TRUE(before.exists && !before.timer_handle.expired());
+    atapp::test_access::set_sys_now(root.get_next_tick_time());
+    root.tick();
+    const auto after = atapp::test_access::handle_info(connector, 5);
+    CASE_EXPECT_EQ(before.reconnect_retry_times, after.reconnect_retry_times);
+    CASE_EXPECT_TRUE(before.reconnect_next_timepoint == after.reconnect_next_timepoint);
+    CASE_EXPECT_EQ(1, g_topo_test_ctx.forward_response_count);
+    CASE_EXPECT_EQ(EN_ATBUS_ERR_ATNODE_INVALID_ID, g_topo_test_ctx.last_forward_response_error);
+  } else {
+    CASE_EXPECT_EQ(0, send_test_message(root, 4, "new"));
+  }
+  CASE_EXPECT_EQ(suspended || retry ? 2u : 1u, target->get_pending_message_count());
   CASE_EXPECT_EQ(2u, atapp::test_access::proxy_bus_id(connector, 4));
   CASE_EXPECT_EQ(5u, atapp::test_access::proxy_bus_id(connector, 2));
   CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, 3));
@@ -681,13 +742,13 @@ static void check_enqueue_after_ancestor_move(bool suspended, bool proxy_only, a
   if (!atapp::test_access::is_ready(connector, 4)) return;
   atapp::test_access::set_sys_now(root.get_next_tick_time());
   root.tick();
-  const auto expected = suspended ? std::vector<std::string>{"old", "new"} : std::vector<std::string>{"new"};
+  const auto expected = suspended || retry ? std::vector<std::string>{"old", "new"} : std::vector<std::string>{"new"};
   pump_apps_until([&]() { return g_topo_test_ctx.received_messages.size() >= expected.size(); },
                   std::chrono::seconds(8), root, middle, leaf);
   CASE_EXPECT_TRUE(g_topo_test_ctx.received_messages == expected);
   CASE_EXPECT_TRUE(g_topo_test_ctx.received_direct_source_ids == std::vector<atapp::app_id_t>(expected.size(), 5));
   CASE_EXPECT_EQ(0u, target->get_pending_message_count());
-  CASE_EXPECT_EQ(0, g_topo_test_ctx.forward_response_count);
+  CASE_EXPECT_EQ(retry ? 1 : 0, g_topo_test_ctx.forward_response_count);
 }
 
 enum class route_update {
@@ -2008,6 +2069,138 @@ CASE_TEST(atapp_topology_change, ready_during_retry_warning) {
   check_timer_warning_recovery(warning_recovery::retry_ready);
 }
 
+CASE_TEST(atapp_topology_change, ready_atbus_skips_unrequested_drain_notification) {
+  atapp::app root;
+  std::shared_ptr<counting_atbus_connector> connector;
+  auto target = setup_counting_endpoint(root, connector);
+  CASE_EXPECT_TRUE(target && target->has_connection_handle());
+  if (!target || !target->has_connection_handle()) return;
+
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "first"));
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "second"));
+  atapp::test_access::set_ready(connector, 4);
+  CASE_EXPECT_EQ(1, target->retry_pending_messages(root.get_last_tick_time(), 1));
+  CASE_EXPECT_EQ(1, target->retry_pending_messages(root.get_last_tick_time()));
+  CASE_EXPECT_TRUE(connector->notifications == std::vector<size_t>{1});
+
+  atapp::test_access::set_unready(connector, 4);
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "third"));
+  target->request_pending_message_notification();
+  atapp::test_access::set_ready(connector, 4);
+  CASE_EXPECT_EQ(1, target->retry_pending_messages(root.get_last_tick_time()));
+  CASE_EXPECT_EQ(0, target->retry_pending_messages(root.get_last_tick_time()));
+  CASE_EXPECT_TRUE(connector->notifications == std::vector<size_t>({1, 1, 0}));
+  CASE_EXPECT_TRUE(connector->sent == std::vector<std::string>({"first", "second", "third"}));
+}
+
+CASE_TEST(atapp_topology_change, drain_notifications_follow_rebound_handles) {
+  atapp::app root;
+  std::shared_ptr<counting_atbus_connector> bus;
+  auto target = setup_counting_endpoint(root, bus);
+  CASE_EXPECT_TRUE(target && target->has_connection_handle());
+  if (!target || !target->has_connection_handle()) return;
+
+  auto attach = [&](const std::shared_ptr<counting_atbus_connector> &connector, atapp::app_id_t id) {
+    put_topology_peer(root, id, root.get_app_id());
+    auto source = root.mutable_endpoint(make_downstream_discovery(id));
+    atapp::test_access::set_ready(connector, id);
+    auto *handle = source ? source->get_ready_connection_handle() : nullptr;
+    atapp::test_access::set_unready(connector, id);
+    if (handle) target->add_connection_handle(*handle);
+    return handle;
+  };
+  CASE_EXPECT_TRUE(attach(bus, 7) != nullptr);
+
+  // A separately registered instance is a custom connector, even when it uses the same transport.
+  auto other = root.add_connector<counting_atbus_connector>();
+  auto *first = attach(other, 5);
+  auto *second = attach(other, 6);
+  CASE_EXPECT_TRUE(first && second);
+  if (!first || !second) return;
+  auto drain = [&]() {
+    atapp::test_access::set_ready(bus, 4);
+    CASE_EXPECT_EQ(1, target->retry_pending_messages(root.get_last_tick_time()));
+    atapp::test_access::set_unready(bus, 4);
+  };
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "both"));
+  drain();
+  CASE_EXPECT_TRUE(other->notifications == std::vector<size_t>({1, 0}));
+  target->remove_connection_handle(*first);
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "one"));
+  drain();
+  CASE_EXPECT_TRUE(other->notifications == std::vector<size_t>({1, 0, 1, 0}));
+
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "moved"));
+  auto *source = root.get_endpoint(6);
+  CASE_EXPECT_TRUE(source != nullptr);
+  if (!source) return;
+  source->add_connection_handle(*second);
+  drain();
+  // Both remaining handles only request one-shot notifications.
+  CASE_EXPECT_TRUE(bus->notifications == std::vector<size_t>({1, 0, 1, 0, 1}));
+  CASE_EXPECT_TRUE(bus->sent == std::vector<std::string>({"both", "one", "moved"}));
+  CASE_EXPECT_EQ(0, send_test_message(root, 6, "own"));
+  atapp::test_access::set_ready(other, 6);
+  CASE_EXPECT_EQ(1, source->retry_pending_messages(root.get_last_tick_time()));
+  CASE_EXPECT_TRUE(other->notifications == std::vector<size_t>({1, 0, 1, 0, 1, 1, 0}));
+  CASE_EXPECT_TRUE(other->sent == std::vector<std::string>{"own"});
+}
+
+CASE_TEST(atapp_topology_change, unready_rebind_notifies_once_during_backoff) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  std::shared_ptr<counting_atbus_connector> bus;
+  auto source = setup_counting_endpoint(root, bus);
+  CASE_EXPECT_TRUE(source != nullptr);
+  if (!source) return;
+  atapp::test_access::set_ready(bus, 4);
+  auto *handle = source->get_ready_connection_handle();
+  CASE_EXPECT_TRUE(handle != nullptr);
+  if (!handle) return;
+  atapp::test_access::set_unready(bus, 4);
+  const auto before = atapp::test_access::handle_info(bus, 4);
+  auto target = atapp::atapp_endpoint::create(root);
+  target->update_discovery(source->get_discovery());
+  target->add_connection_handle(*handle);
+  atapp::test_access::set_sys_now(root.get_next_tick_time());
+  root.tick();
+  CASE_EXPECT_TRUE(bus->notifications == std::vector<size_t>{0});
+  CASE_EXPECT_EQ(0, target->retry_pending_messages(root.get_last_tick_time()));
+  CASE_EXPECT_TRUE(bus->notifications == std::vector<size_t>{0});
+  const auto after = atapp::test_access::handle_info(bus, 4);
+  CASE_EXPECT_TRUE(after.exists && !after.timer_handle.expired());
+  CASE_EXPECT_EQ(before.reconnect_retry_times, after.reconnect_retry_times);
+  CASE_EXPECT_TRUE(before.reconnect_next_timepoint == after.reconnect_next_timepoint);
+}
+
+CASE_TEST(atapp_topology_change, atbus_drain_after_reconnect_suspension) {
+  atapp::app root;
+  auto restore = gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
+  std::shared_ptr<counting_atbus_connector> bus;
+  auto target = setup_counting_endpoint(root, bus);
+  CASE_EXPECT_TRUE(target && target->has_connection_handle());
+  if (!target || !target->has_connection_handle()) return;
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "active"));
+  const auto before = atapp::test_access::handle_info(bus, 4);
+  CASE_EXPECT_EQ(1, target->retry_pending_messages(target->get_next_pending_message_timeout()));
+  CASE_EXPECT_TRUE(bus->notifications == std::vector<size_t>{1});
+  const auto after = atapp::test_access::handle_info(bus, 4);
+  CASE_EXPECT_EQ(before.reconnect_retry_times, after.reconnect_retry_times);
+  CASE_EXPECT_TRUE(before.reconnect_next_timepoint == after.reconnect_next_timepoint);
+
+  CASE_EXPECT_EQ(0, send_test_message(root, 4, "suspended"));
+  if (!exhaust_proxy_retries(root, 4)) return;
+  // Dropping the extra binding must preserve the one-shot subscription made when retries stopped.
+  atapp::atapp_connection_handle extra;
+  target->add_connection_handle(extra);
+  target->remove_connection_handle(extra);
+  CASE_EXPECT_EQ(1, target->retry_pending_messages(target->get_next_pending_message_timeout()));
+  CASE_EXPECT_TRUE(bus->notifications == std::vector<size_t>({1, 1, 0}));
+  CASE_EXPECT_FALSE(target->has_connection_handle());
+  CASE_EXPECT_FALSE(atapp::test_access::has_handle(bus, 4));
+  CASE_EXPECT_TRUE(bus->sent.empty());
+}
+
 CASE_TEST(atapp_topology_change, release_idle_proxy_chain) {
   atapp::app root;
   const bool ready = setup_passive_proxy_chain(root);
@@ -2570,31 +2763,39 @@ CASE_TEST(atapp_topology_change, compressed_proxy_move_wakes_leaf_below_proxy_on
 }
 
 CASE_TEST(atapp_topology_change, enqueue_after_ancestor_move_resumes_suspended_parent) {
-  check_enqueue_after_ancestor_move(true, false);
+  check_queue_after_ancestor_move(ancestor_move::suspended, false);
 }
 
 CASE_TEST(atapp_topology_change, enqueue_after_ancestor_move_resumes_suspended_proxy_only_parent) {
-  check_enqueue_after_ancestor_move(true, true);
+  check_queue_after_ancestor_move(ancestor_move::suspended, true);
 }
 
 CASE_TEST(atapp_topology_change, enqueue_after_ancestor_move_replaces_ready_route) {
-  check_enqueue_after_ancestor_move(false, false);
+  check_queue_after_ancestor_move(ancestor_move::ready, false);
 }
 
 CASE_TEST(atapp_topology_change, enqueue_after_ancestor_move_replaces_ready_proxy_only_route) {
-  check_enqueue_after_ancestor_move(false, true);
+  check_queue_after_ancestor_move(ancestor_move::ready, true);
 }
 
 CASE_TEST(atapp_topology_change, consecutive_indirect_proxies_replace_ready_route_on_enqueue) {
-  check_enqueue_after_ancestor_move(false, false, 8);
+  check_queue_after_ancestor_move(ancestor_move::ready, false, 8);
 }
 
 CASE_TEST(atapp_topology_change, consecutive_indirect_proxies_replace_ready_proxy_only_route_on_enqueue) {
-  check_enqueue_after_ancestor_move(false, true, 8);
+  check_queue_after_ancestor_move(ancestor_move::ready, true, 8);
 }
 
 CASE_TEST(atapp_topology_change, consecutive_indirect_proxies_resume_suspended_route_on_enqueue) {
-  check_enqueue_after_ancestor_move(true, true, 8);
+  check_queue_after_ancestor_move(ancestor_move::suspended, true, 8);
+}
+
+CASE_TEST(atapp_topology_change, consecutive_indirect_proxies_rebind_without_discovery) {
+  check_queue_after_ancestor_move(ancestor_move::missing_discovery, true, 8);
+}
+
+CASE_TEST(atapp_topology_change, consecutive_indirect_proxies_rebind_after_failed_retry) {
+  check_queue_after_ancestor_move(ancestor_move::retry, true, 8);
 }
 
 CASE_TEST(atapp_topology_change, compressed_proxy_move_wakes_leaf_skipping_connected_grandparent) {

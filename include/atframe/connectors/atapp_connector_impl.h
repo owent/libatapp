@@ -43,7 +43,8 @@ struct atapp_connector_bind_helper {
   // This API is used by inner system and will not be exported, do not call it directly
   static LIBATAPP_MACRO_API_SYMBOL_HIDDEN void unbind(atapp_connection_handle &handle, atapp_connector_impl &connect);
   // This API is used by inner system and will not be exported, do not call it directly
-  static LIBATAPP_MACRO_API_SYMBOL_HIDDEN void bind(atapp_connection_handle &handle, atapp_connector_impl &connect);
+  static LIBATAPP_MACRO_API_SYMBOL_HIDDEN void bind(atapp_connection_handle &handle, atapp_connector_impl &connect,
+                                                    bool notify_on_drain = true);
   static LIBATAPP_MACRO_API_SYMBOL_HIDDEN void reset_for_retry(atapp_connection_handle &handle) noexcept;
 };
 
@@ -57,6 +58,7 @@ class atapp_connection_handle {
     kNone = 0x00,
     kClosing = 0x01,
     kReady = 0x02,
+    kDrainOnRequest = 0x04,
   };
 
   UTIL_DESIGN_PATTERN_NOCOPYABLE(atapp_connection_handle)
@@ -94,6 +96,10 @@ class atapp_connection_handle {
   ATFW_UTIL_FORCEINLINE atapp_endpoint *get_endpoint() const noexcept { return endpiont_; }
 
  private:
+  inline bool drain_on_request() const noexcept {
+    return (flags_ & static_cast<uint32_t>(flags_t::kDrainOnRequest)) != 0;
+  }
+
   uint32_t flags_;
   union {
     void *private_data_ptr_;
@@ -194,7 +200,7 @@ class LIBATAPP_MACRO_API_SYMBOL_VISIBLE atapp_connector_impl {
   LIBATAPP_MACRO_API virtual void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &);
 
   /**
-   * @brief Called once per bound connector when the first message is queued or retry drains the queue.
+   * @brief Called once per bound custom connector when the first message is queued or retry drains the queue.
    * @note An endpoint can also request a one-shot notification on the next successful enqueue.
    *       A request during connect also reports an empty queue on the first wake if no message was queued.
    */

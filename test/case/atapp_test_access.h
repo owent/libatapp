@@ -16,6 +16,8 @@ class test_access {
 
   static void set_sys_now(atfw::util::time::time_utility::raw_time_t tp) noexcept { app::test_set_sys_now(tp); }
 
+  static void set_atbus_connector(app &owner, const connector_ptr &connector) { owner.atbus_connector_ = connector; }
+
   static atbus::bus_id_t proxy_bus_id(const connector_ptr &connector, atbus::bus_id_t id) noexcept {
     return connector->test_get_connection_handle_proxy_bus_id(id);
   }

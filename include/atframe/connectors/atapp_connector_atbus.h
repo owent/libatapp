@@ -68,7 +68,6 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
  private:
   friend class app;
-  friend struct atapp_endpoint_bind_helper;
 
 #if !defined(NDEBUG)
   friend class test_access;
@@ -105,7 +104,6 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
   static bool need_keep_handle(const atbus_connection_handle_data &handle_data) noexcept;
   bool has_downstream(const atapp_endpoint &endpoint) const noexcept;
-  bool is_reconnect_suspended(const atapp_connection_handle &handle) const noexcept;
   bool check_handle_leak(const atbus_connection_handle_ptr_t &handle, bool odd);
   void release_leaked_handle(atbus_connection_handle_ptr_t handle);
 
@@ -125,6 +123,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   bool is_proxy_ready(atbus::bus_id_t proxy_bus_id) const noexcept;
   void refresh_indirect_downstream(atbus::bus_id_t upstream_id, bool rebind_children);
   bool refresh_proxy_route(const atbus_connection_handle_ptr_t &handle, bool upstream_changed);
+  void refresh_pending_route(atapp_endpoint &endpoint, atbus_connection_handle_ptr_t target, bool resume_suspended);
 
   bool need_timer(const atbus_connection_handle_ptr_t &handle) const noexcept;
   void update_timer(const atbus_connection_handle_ptr_t &handle, atfw::util::time::time_utility::raw_time_t timeout);
@@ -147,13 +146,7 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
       const atapp_connection_handle::ptr_t &handle, const atbus::topology_registry::ptr_t &topology_registry,
       bool allow_proxy, const atbus_connection_handle_data *scheduled_handle = nullptr);
 
-  int32_t on_start_connect_to_upstream_peer(const etcd_discovery_node &discovery,
-                                            const atapp_connection_handle::ptr_t &handle,
-                                            const atbus::topology_peer::ptr_t &next_hop_peer);
-
-  int32_t on_start_connect_to_downstream_peer(const etcd_discovery_node &discovery,
-                                              const atapp_connection_handle::ptr_t &handle,
-                                              const atbus::topology_peer::ptr_t &next_hop_peer);
+  bool bind_topology_peer(const atbus_connection_handle_ptr_t &handle, atbus::bus_id_t next_hop_id);
 
   int32_t on_start_connect_to_proxy_by_upstream(const etcd_discovery_node &discovery,
                                                 const atapp_connection_handle::ptr_t &handle);

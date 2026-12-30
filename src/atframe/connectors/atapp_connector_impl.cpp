@@ -10,7 +10,6 @@
 #include <new>
 
 #include "atframe/atapp.h"
-#include "atframe/connectors/atapp_connector_atbus.h"
 #include "atframe/connectors/atapp_endpoint.h"
 
 LIBATAPP_MACRO_NAMESPACE_BEGIN
@@ -37,7 +36,8 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_connector_bind_helper::unbind(atapp_
 }
 
 LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_connector_bind_helper::bind(atapp_connection_handle &handle,
-                                                                        atapp_connector_impl &connect) {
+                                                                        atapp_connector_impl &connect,
+                                                                        bool notify_on_drain) {
   if (handle.connector_ == &connect || connect.is_destroying_) {
     return;
   }
@@ -47,6 +47,10 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_connector_bind_helper::bind(atapp_co
   }
 
   handle.connector_ = &connect;
+  handle.flags_ &= ~static_cast<uint32_t>(atapp_connection_handle::flags_t::kDrainOnRequest);
+  if (!notify_on_drain) {
+    handle.flags_ |= static_cast<uint32_t>(atapp_connection_handle::flags_t::kDrainOnRequest);
+  }
   connect.handles_.insert(&handle);
 }
 
@@ -58,9 +62,16 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_connector_bind_helper::reset_for_ret
 
 LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::unbind(atapp_connection_handle &handle,
                                                                          atapp_endpoint &endpoint) {
-  if (endpoint.refer_connections_.erase(&handle) > 0) {
+  auto &connections = endpoint.refer_connections_;
+  if (connections.erase(&handle) > 0) {
     atapp_endpoint::internal_accessor::touch(endpoint);
-    if (endpoint.refer_connections_.empty() && (endpoint.flags_ & atapp_endpoint::kClosing) == 0) {
+    // 只有移走常驻订阅者时才需要检查是否还有其他订阅者。
+    if (!handle.drain_on_request() && (endpoint.flags_ & atapp_endpoint::kNotifyOnDrain) != 0 &&
+        std::all_of(connections.begin(), connections.end(),
+                    [](const atapp_connection_handle *other) { return other->drain_on_request(); })) {
+      endpoint.flags_ &= ~atapp_endpoint::kNotifyOnDrain;
+    }
+    if (connections.empty() && (endpoint.flags_ & atapp_endpoint::kClosing) == 0) {
       endpoint.reset_gc_timepoint(endpoint.owner_->get_next_tick_time());
       endpoint.add_waker(endpoint.gc_timepoint_);
     }
@@ -84,13 +95,14 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::bind(atapp_con
   atapp_endpoint::internal_accessor::touch(endpoint);
   handle.endpiont_ = &endpoint;
   endpoint.refer_connections_.insert(&handle);
+  if (!handle.drain_on_request()) {
+    endpoint.flags_ |= atapp_endpoint::kNotifyOnDrain;
+  }
   bool wake = handle.is_ready();
   if (previous != nullptr) {
-    // 暂停状态随句柄迁移，待发队列和通知订阅属于端点。
-    auto *atbus = endpoint.get_owner()->get_atbus_connector().get();
-    if (atbus && handle.get_connector() == atbus && atbus->is_reconnect_suspended(handle)) {
+    // 未就绪的句柄可能已暂停重连。换绑时在新端点订阅一次，已有队列保留原唤醒。
+    if (!wake && handle.drain_on_request()) {
       endpoint.flags_ |= atapp_endpoint::kNotifyOnNextSend;
-      // 如果pending_message_不为空，则本来就有waker。所以只有为空时需要补一个waker以防泄露。
       wake = endpoint.pending_message_.empty();
     }
     unbind(handle, *previous);

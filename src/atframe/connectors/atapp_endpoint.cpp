@@ -549,7 +549,9 @@ atapp_endpoint::retry_pending_messages(const atfw::util::time::time_utility::raw
 #if defined(LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST) && LIBATAPP_ENABLE_CUSTOM_COUNT_FOR_STD_LIST
     pending_message_count_ = 0;
 #endif
-    notify_pending_messages_changed();
+    if ((flags_ & (kNotifyOnNextSend | kNotifyOnDrain)) != 0) {
+      notify_pending_messages_changed();
+    }
   }
 
   // 空队列通知可能重新入队，并在重入 tick 时消耗已有的唤醒记录。

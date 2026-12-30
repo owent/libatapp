@@ -2728,7 +2728,7 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
       atbus::channel::make_address("loopback://", get_app_name(), 0, addr);
       int res = loopback_connector_->on_start_connect(*discovery, *ret, addr, handle);
       if (0 == res && handle.use_count() > 1) {
-        atapp_connector_bind_helper::bind(*handle, *loopback_connector_);
+        atapp_connector_bind_helper::bind(*handle, *loopback_connector_, false);
         atapp_endpoint_bind_helper::bind(*handle, *ret);
 
         FWLOGINFO("atapp endpoint {}({}) connect loopback connector success and use handle {}", ret->get_id(),
@@ -2778,7 +2778,9 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
         const int res = connector_protocol->on_start_connect(*discovery, *ret, addr, handle);
         const bool retained = handle.use_count() > 1;
         if (0 == res && retained && !handle->is_closing() && !atapp_endpoint::internal_accessor::is_closing(*ret)) {
-          atapp_connector_bind_helper::bind(*handle, *connector_protocol);
+          const bool notify_on_drain =
+              connector_protocol != atbus_connector_ && connector_protocol != loopback_connector_;
+          atapp_connector_bind_helper::bind(*handle, *connector_protocol, notify_on_drain);
           atapp_endpoint_bind_helper::bind(*handle, *ret);
 
           FWLOGINFO("connect address {} of atapp endpoint {}({}) success and use handle {}", ret->get_id(),

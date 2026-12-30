@@ -145,6 +145,8 @@ class atapp_endpoint {
     kCheckMask = kCheckEven | kCheckOdd,
     // 查询或使用端点也算访问它绑定的 atbus 句柄，无需在发送路径查找 handles_。
     kCheckHandle = 0x100,
+    // 随句柄绑定关系维护，入队通知只消费一次性订阅。
+    kNotifyOnDrain = 0x200,
   };
   uint16_t flags_ = 0;
   app *ATFW_UTIL_MACRO_NONNULL owner_;
