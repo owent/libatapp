@@ -148,8 +148,9 @@ public:
         const atapp::protocol::atapp_metadata *metadata);
     virtual void on_receive_forward_response(...);
 
-    // Discovery events
-    virtual void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &);
+    // The endpoint applies the full update. Only invalidate routes when routing inputs may have changed.
+    virtual void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &,
+                                    bool route_changed = true);
 };
 ```
 
@@ -210,34 +211,31 @@ public:
 
 ## ATBus Connector Routing
 
-The `atapp_connector_atbus` performs topology-aware routing in `try_connect_to()`:
+Trace `resolve_route()`, `refresh_route()` and `ensure_connection()` in that order.
+See the [routing design](../../../docs/atbus-routing.md) for examples and tests.
 
-```
-Target resolution:
-  1. Is target self?         → loopback connector
-  2. Is target a known peer? → direct atbus connection
-  3. Same upstream parent?   → direct connection attempt
-  4. Target is upstream?     → connect directly to upstream
-  5. Target is downstream?   → route down the tree
-  6. Otherwise:              → forward to upstream proxy
-```
-
-### Reconnect Logic
-
-- Reconnect uses exponential backoff
-- Configurable: `reconnect_tick_interval` (base interval), `reconnect_max_try_times` (max retries)
-- Each failed attempt increases the backoff multiplier
-- Timer is managed via `jiffies_timer_watcher_t` (can cancel with `remove_custom_timer`)
-
-### Handle Map
-
-The atbus connector maintains a handle map keyed by `bus_id`:
-
-```cpp
-// Internal: bus_id → connection_handle mapping
-// Used for fast lookup when routing messages
-// Handles are added on connection, removed on disconnect
-```
+- The application dispatches each protocol to its owning connector. Keep
+  protocol selection in that layer. The atbus connector can rely on this
+  contract when evaluating the supplied addresses.
+- Route by node ID. Node names must be unique. Different IDs sharing a name
+  have undefined behavior. If a collision occurs, service discovery is
+  expected to publish a rename for the old ID. Keep name reconciliation
+  out of the atbus connector.
+- Use one physical next hop per target. Respect the bus-managed upstream
+  and passive downstream policies.
+- Check a direct candidate before its ancestors. A missing discovery record
+  blocks further lookup unless the candidate already has a permitted physical
+  connection. A business handle's Ready state cannot substitute for it.
+- Mark affected targets dirty on changes. Wake queued endpoints and revalidate
+  when sending or retrying.
+- Preserve the explicit first connection attempt. Only live queued messages
+  drive later attempts. The physical ID owns the shared deadline and in-flight
+  attempt. Never scan dependents to infer demand.
+- Check `bus.reconnect_start_interval` (2s) and `bus.reconnect_max_interval`
+  (60s). Verify that idle disconnects do not redial and that a passive
+  connection can still wake pending endpoints.
+- Removing a business handle must preserve a shared physical record needed by
+  other endpoints or its cooldown.
 
 ## Connection Handle
 

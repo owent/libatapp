@@ -1,6 +1,6 @@
 # Copyright 2026 atframework
 # E group - discovery lifecycle & reconnect test: node1 (E.3 variant)
-# Same as discovery_1 but with max_interval=8s and max_try_times=8
+# Same as discovery_1 but with max_interval=8s
 # to observe exponential backoff capping behavior
 atapp:
   id: 0x00000501
@@ -24,7 +24,6 @@ atapp:
     retry_interval: 3s
     reconnect_start_interval: 2s
     reconnect_max_interval: 8s
-    reconnect_max_try_times: 8
     lost_topology_timeout: 32s
     fault_tolerant: 3
     message_size: 64KB

@@ -1,6 +1,6 @@
 # Copyright 2026 atframework
 # E group - discovery lifecycle & reconnect test: node1 (E.4 variant)
-# start_interval=30s (far reconnect timer) and lost_topology_timeout=8s (near replacement)
+# start_interval=30s (far cooldown cleanup) and lost_topology_timeout=8s (near replacement)
 # to verify update_timer replacement when new timeout < old timeout
 atapp:
   id: 0x00000501
@@ -24,7 +24,6 @@ atapp:
     retry_interval: 3s
     reconnect_start_interval: 30s
     reconnect_max_interval: 60s
-    reconnect_max_try_times: 3
     lost_topology_timeout: 8s
     fault_tolerant: 3
     message_size: 64KB

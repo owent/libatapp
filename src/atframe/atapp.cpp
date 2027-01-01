@@ -22,6 +22,7 @@
 #include <common/platform_compat.h>
 #include <common/string_oprs.h>
 #include <memory/rc_ptr.h>
+#include <nostd/mutex.h>
 
 #include <cli/shell_font.h>
 #include <log/log_sink_file_backend.h>
@@ -35,6 +36,7 @@
 #include <signal.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
@@ -42,9 +44,13 @@
 #include <iterator>
 #include <limits>
 #include <list>
+#include <memory>
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 #if !(defined(ATFRAMEWORK_UTILS_THREAD_TLS_USE_PTHREAD) && ATFRAMEWORK_UTILS_THREAD_TLS_USE_PTHREAD) && \
     __cplusplus >= 201103L
 #  include <mutex>
@@ -1279,9 +1285,7 @@ LIBATAPP_MACRO_API int app::reload() {
           conf_.bus_conf.scope, conf_.bus_conf.namespace_name, conf_.bus_conf.node_labels,
           gsl::span<const atbus::node::gateway_t>{conf_.bus_conf.gateway.data(), conf_.bus_conf.gateway.size()});
     }
-    if (atbus_connector_) {
-      atbus_connector_->reload();
-    }
+    invoke_connectors(&atapp_connector_impl::reload);
 
     // step 7.2 if inited, let all modules reload
     stats_.module_reload.clear();
@@ -1383,6 +1387,7 @@ LIBATAPP_MACRO_API int app::tick() {
 
   end_tp += conf_.timer_tick_round_timeout;
 
+  bool first_round = true;
   do {
     tick_timer_.last_tick_timepoint = get_sys_now();
     active_count = 0;
@@ -1409,6 +1414,12 @@ LIBATAPP_MACRO_API int app::tick() {
       }
     }
 
+    // 同一帧可能处理多轮事件。总线先收尾握手，连接器维护完成后再补发队列。
+    if (first_round) {
+      first_round = false;
+      invoke_connectors(&atapp_connector_impl::tick);
+    }
+
     // step 3. process internal events
     // This should be called at last, because it only concern time
     atfw::util::time::time_utility::update();
@@ -1422,7 +1433,7 @@ LIBATAPP_MACRO_API int app::tick() {
       stats_.last_proc_event_count += static_cast<uint64_t>(active_count);
     }
     atfw::util::time::time_utility::update();
-  } while (active_count > 0 && tick_timer_.last_tick_timepoint < end_tp);
+  } while (active_count > 0 && get_sys_now() < end_tp);
 
   if (!is_closing()) {
     check_endpoint_leaks();
@@ -1944,13 +1955,19 @@ LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t::duration app::get
     const noexcept {
   const google::protobuf::Duration &dur = conf_.origin.timer().message_timeout();
   if (dur.seconds() <= 0 && dur.nanos() <= 0) {
-    return std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(5));
+    return std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(8));
   }
 
   atfw::util::time::time_utility::raw_time_t::duration ret =
       std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(dur.seconds()));
   ret += std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(dur.nanos()));
   return ret;
+}
+
+std::chrono::system_clock::duration app::get_configure_idle_proxy_timeout() const noexcept {
+  std::chrono::system_clock::duration timeout{};
+  protobuf_to_chrono_set_duration(timeout, conf_.origin.bus().idle_proxy_timeout());
+  return timeout > std::chrono::system_clock::duration::zero() ? timeout : std::chrono::seconds(2);
 }
 
 LIBATAPP_MACRO_API void app::pack(atapp::protocol::atapp_topology_info &out) const {
@@ -2206,39 +2223,12 @@ LIBATAPP_MACRO_API int32_t app::send_message(uint64_t target_node_id, int32_t ty
     return ret;
   } while (false);
 
-  // Try to create endpoint from discovery
-  do {
-    if (!internal_module_service_discovery_) {
-      break;
-    }
-
-    etcd_discovery_node::ptr_t node =
-        internal_module_service_discovery_->get_global_discovery().get_node_by_id(target_node_id);
-    if (!node) {
-      break;
-    }
-
-    return send_message(node, type, data, msg_sequence, metadata);
-  } while (false);
-
-  // Fallback to old atbus connector
-  if (check_flag(flag_t::kDisableAtbusFallback)) {
+  // 仅有拓扑时无法选择连接器。交由调用方在 discovery 到达后重发，不创建空端点。
+  auto node = get_discovery_node_by_id(target_node_id);
+  if (!node) {
     return EN_ATBUS_ERR_ATNODE_NOT_FOUND;
   }
-  if (!bus_node_) {
-    return EN_ATAPP_ERR_NOT_INITED;
-  }
-
-  atbus::node::send_data_options_t opts;
-  if (msg_sequence != nullptr) {
-    opts.sequence = *msg_sequence;
-  }
-  int ret = bus_node_->send_data(target_node_id, type, data, opts);
-  if (msg_sequence != nullptr) {
-    *msg_sequence = opts.sequence;
-  }
-
-  return ret;
+  return send_message(node, type, data, msg_sequence, metadata);
 }
 
 LIBATAPP_MACRO_API int32_t app::send_message(const std::string &target_node_name, int32_t type,
@@ -2625,7 +2615,7 @@ LIBATAPP_MACRO_API void app::remove_endpoint(const atapp_endpoint::ptr_t &enpoin
   atapp_endpoint::internal_accessor::close(*keep_alive);
 }
 
-atapp_endpoint::ptr_t app::index_endpoint(const atapp::protocol::atapp_discovery &info, bool create) {
+atapp_endpoint::ptr_t app::update_endpoint_indexes(const atapp::protocol::atapp_discovery &info, bool create) {
   const auto id = info.id();
   const auto &name = info.name();
   auto by_id = 0 == id ? endpoint_index_by_id_.end() : endpoint_index_by_id_.find(id);
@@ -2676,15 +2666,12 @@ atapp_endpoint::ptr_t app::index_endpoint(const atapp::protocol::atapp_discovery
   return ret;
 }
 
-LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discovery_node::ptr_t &discovery) {
-  if (is_closing() || !discovery) {
-    return nullptr;
-  }
-
+atapp_endpoint::ptr_t app::index_endpoint(const etcd_discovery_node::ptr_t &discovery, bool create,
+                                          bool route_changed) {
   const auto id = discovery->get_discovery_info().id();
   const auto &name = discovery->get_discovery_info().name();
   atapp_endpoint::ptr_t ret;
-  if (id != 0) {
+  if (create && id != 0) {
     auto by_id = endpoint_index_by_id_.find(id);
     const bool same_node = by_id != endpoint_index_by_id_.end() && by_id->second->get_discovery() == discovery;
     if (same_node || (by_id != endpoint_index_by_id_.end() && by_id->second->get_name() == name)) {
@@ -2699,28 +2686,40 @@ LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discov
            (discovery->get_version().modify_revision > 0 &&
             (current->get_context_addr() != discovery->get_context_addr() ||
              current->get_version().modify_revision > discovery->get_version().modify_revision)))) {
-        return mutable_endpoint(current);
+        return index_endpoint(current, true);
       }
     }
   }
   if (!ret) {
-    ret = index_endpoint(discovery->get_discovery_info(), true);
+    ret = update_endpoint_indexes(discovery->get_discovery_info(), create);
   }
   if (ret != nullptr) {
-    atapp_endpoint::internal_accessor::refresh_discovery(*ret, discovery, false);
+    // 先按旧名称维护索引，再应用 discovery。只有显式 PUT 才能通知原地更新的无版本节点。
+    atapp_endpoint::internal_accessor::refresh_discovery(*ret, discovery, !create, route_changed);
   }
+  return ret;
+}
+
+LIBATAPP_MACRO_API atapp_endpoint::ptr_t app::mutable_endpoint(const etcd_discovery_node::ptr_t &node) {
+  if (is_closing() || !node) {
+    return nullptr;
+  }
+  auto ret = index_endpoint(node, true);
 
   // A cached endpoint can outlive its last handle. on_start_connect may send again before bind.
   if (ret && !ret->has_connection_handle()) {
-    const auto now = check_flag(flag_t::kInTick) ? tick_timer_.last_tick_timepoint : get_sys_now();
-    if (!atapp_endpoint::internal_accessor::begin_connect(*ret, now)) {
+    if (!atapp_endpoint::internal_accessor::begin_connect(*ret, get_tick_or_sys_time())) {
       return ret;
     }
     auto guard = gsl::finally([&]() { atapp_endpoint::internal_accessor::end_connect(*ret); });
     ret->add_waker(get_next_tick_time());
     const auto handle = std::make_shared<atapp_connection_handle>();
 
-    bool is_loopback = (0 == id || id == get_app_id()) && (name.empty() || name == get_app_name());
+    // 按 ID 解析出的当前注册可能比调用方传入的快照更新。绑定期间持有该快照，允许回调重入。
+    auto discovery = ret->get_discovery();
+    const auto &info = discovery->get_discovery_info();
+    bool is_loopback =
+        (0 == info.id() || info.id() == get_app_id()) && (info.name().empty() || info.name() == get_app_name());
 
     // Check loopback
     if (handle.use_count() == 1 && loopback_connector_ && is_loopback) {
@@ -2954,7 +2953,7 @@ LIBATAPP_MACRO_API int app::add_custom_timer_with_system_clock(std::chrono::syst
   // When timers are added outside of tick() (e.g. from atbus callbacks during run_noblock()),
   // last_tick_ may not be synced to current time, causing timeout_tick - last_tick_ to exceed
   // get_max_tick_distance() and fail with EN_JTET_TIMEOUT_EXTENDED.
-  auto sys_now = check_flag(flag_t::kInTick) ? tick_timer_.last_tick_timepoint : get_sys_now();
+  const auto sys_now = get_tick_or_sys_time();
   if (timeout_tp <= sys_now) {
     return custom_timer_controller_->add_timer(1, std::move(fn), priv_data, watcher);
   }
@@ -3143,6 +3142,24 @@ int app::apply_configure() {
     if (endpoint_check_.interval <= std::chrono::steady_clock::duration::zero()) {
       endpoint_check_.interval = endpoint_check_t::default_interval();
     }
+    // 异常巡检至少间隔两个正常回收周期，避免把等待 GC、握手或冷却的句柄当作泄露。
+    using duration = std::chrono::steady_clock::duration;
+    auto timeout = [](const google::protobuf::Duration &value, std::chrono::seconds fallback) {
+      duration result{};
+      protobuf_to_chrono_set_duration(result, value);
+      return result > duration::zero() ? result : duration{fallback};
+    };
+    const auto &bus = conf_.origin.bus();
+    const auto &gc = conf_.origin.timer().endpoint_gc_timeout();
+    const auto longest = (std::max)({
+        std::chrono::duration_cast<duration>(get_configure_idle_proxy_timeout()),
+        std::chrono::duration_cast<duration>(get_configure_message_timeout()),
+        timeout(gc, std::chrono::seconds(gc.seconds() < 0 ? 60 : 0)),
+        timeout(bus.first_idle_timeout(), std::chrono::seconds(0)),
+        timeout(bus.lost_topology_timeout(), std::chrono::seconds(120)),
+        timeout(bus.reconnect_max_interval(), std::chrono::seconds(60)),
+    });
+    endpoint_check_.interval = (std::max)(endpoint_check_.interval, longest * 2);
     // 重载时保留已等待的时间，正在分帧巡检时只调整下一轮间隔。
     if (endpoint_check_.phase == endpoint_check_t::kById && endpoint_check_.bucket_count == 0) {
       endpoint_check_.next += endpoint_check_.interval - old_interval;
@@ -3541,6 +3558,7 @@ void app::check_endpoint_leaks() {
 
 int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_time_t &end_tick) {
   int32_t ret = 0;
+  unsigned wake_count = 0;
   bool more_messages = true;
   bool first_round = true;
   while ((first_round || get_sys_now() < end_tick) && more_messages) {
@@ -3579,6 +3597,11 @@ int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_t
           }
         }
       }
+      // get_sys_now() 使用缓存时间。分批采样，让大量到期回调也受本轮预算限制。
+      if (++wake_count == 16) {
+        atfw::util::time::time_utility::update();
+        wake_count = 0;
+      }
     }
 
     if (loopback_connector_) {
@@ -3598,7 +3621,7 @@ int32_t app::process_internal_events(const atfw::util::time::time_utility::raw_t
 }
 
 int32_t app::process_custom_timers() {
-  auto sys_now = check_flag(flag_t::kInTick) ? tick_timer_.last_tick_timepoint : get_sys_now();
+  const auto sys_now = get_tick_or_sys_time();
   int res = custom_timer_controller_->tick(get_custom_timer_tick(sys_now));
   if (res == jiffies_timer_t::error_type_t::EN_JTET_NOT_INITED) {
     custom_timer_controller_->init(get_custom_timer_tick(sys_now));
@@ -4091,6 +4114,19 @@ LIBATAPP_MACRO_API int app::trigger_event_on_forward_response(const message_send
 
 LIBATAPP_MACRO_API void app::trigger_event_on_discovery_event(etcd_discovery_action_t action,
                                                               const etcd_discovery_node::ptr_t &discovery) {
+  dispatch_discovery_event(action, discovery, true);
+}
+
+void app::flush_route_changes() {
+  auto *changes = route_changes_;
+  route_changes_ = nullptr;
+  if (atbus_connector_ && changes != nullptr) {
+    atbus_connector_->invalidate_routes(*changes);
+  }
+}
+
+void app::dispatch_discovery_event(etcd_discovery_action_t action, const etcd_discovery_node::ptr_t &discovery,
+                                   bool route_changed) {
   // 入参可能引用端点的 discovery_，回调期间换绑节点不能改变本次通知。
   const auto node = discovery;
   atapp_endpoint::ptr_t ep;
@@ -4100,9 +4136,13 @@ LIBATAPP_MACRO_API void app::trigger_event_on_discovery_event(etcd_discovery_act
       FWLOGINFO("app {}({}, type={}:{}) got a PUT discovery event({}({}, type={}:{}))", get_app_name(), get_app_id(),
                 get_type_id(), get_type_name(), discovery_info.name(), discovery_info.id(), discovery_info.type_id(),
                 discovery_info.type_name());
-      ep = index_endpoint(discovery_info, false);
+      ep = index_endpoint(node, false, route_changed);
       if (ep != nullptr) {
-        atapp_endpoint::internal_accessor::refresh_discovery(*ep, node, true);
+        // 批量 PUT 由路由失效流程统一分组唤醒，避免逐条抢先安排到下一帧。
+        if (route_changed && !ep->has_connection_handle() && ep->get_pending_message_count() != 0 &&
+            (route_changes_ == nullptr || !atbus_connector_ || discovery_info.id() == 0)) {
+          atapp_endpoint::internal_accessor::request_connector_binding_retry(*ep);
+        }
       }
     } else {
       FWLOGINFO("app {}({}, type={}:{}) got a DELETE discovery event({}({}, type={}:{})", get_app_name(), get_app_id(),
@@ -4114,58 +4154,85 @@ LIBATAPP_MACRO_API void app::trigger_event_on_discovery_event(etcd_discovery_act
   std::lock_guard<std::recursive_mutex> lock(connectors_lock_);
   // 重入时仍更新端点和索引，跳过本次连接器通知。
   if (check_flag(flag_t::kNotifyingDiscovery)) {
+    // 不重入对外回调，但不能漏掉嵌套 PUT 引起的路由失效。
+    if (route_changed && atbus_connector_ && node) {
+      atbus_connector_->invalidate(node->get_discovery_info().id());
+    }
     return;
   }
   flag_guard_t guard(*this, flag_t::kNotifyingDiscovery);
   for (std::list<std::shared_ptr<atapp_connector_impl>>::const_iterator iter = connectors_.begin();
        iter != connectors_.end(); ++iter) {
     if (*iter) {
-      (*iter)->on_discovery_event(action, node);
+      (*iter)->on_discovery_event(action, node, route_changed);
     }
   }
+}
+
+bool app::apply_topology_peer(const atfw::util::memory::strong_rc_ptr<protocol::atapp_topology_info> &info) {
+  // PUT 是完整快照。即使省略 data，也要更新顶层进程信息并清空旧标签。
+  auto data = atfw::util::memory::make_strong_rc<atbus::topology_data>();
+  data->pid = info->pid();
+  data->hostname = info->hostname();
+  for (const auto &kv : info->data().label()) {
+    data->labels.emplace(kv.first, kv.second);
+  }
+  auto registry = bus_node_ ? bus_node_->get_topology_registry() : nullptr;
+  if (registry && !registry->update_peer(info->id(), info->upstream_id(), data)) {
+    return false;
+  }
+  // 通知连接器可能重入，先移除已提交的等待项。
+  pending_topology_.erase(info->id());
+  if (atbus_connector_) {
+    atbus_connector_->update_topology_peer(info->id(), info->upstream_id(), data);
+  }
+  return true;
 }
 
 LIBATAPP_MACRO_API void app::trigger_event_on_topology_event(
     etcd_watch_event action,
     const atfw::util::memory::strong_rc_ptr<atapp::protocol::atapp_topology_info> &topology_info,
     const etcd_data_version &) {
-  if (!topology_info) {
+  if (!topology_info || topology_info->id() == 0) {
     return;
   }
 
-  atbus::topology_registry::ptr_t registry;
-  if (bus_node_) {
-    registry = bus_node_->get_topology_registry();
+  const auto id = topology_info->id();
+  if (action == etcd_watch_event::kDelete) {
+    pending_topology_.erase(id);
+    if (id == get_app_id()) {
+      return;
+    }
+    auto registry = bus_node_ ? bus_node_->get_topology_registry() : nullptr;
+    if (registry) {
+      registry->remove_peer(id);
+    }
+    if (atbus_connector_) {
+      atbus_connector_->remove_topology_peer(id);
+    }
+  } else if (!apply_topology_peer(topology_info)) {
+    // 父子互换时先收到新父边会临时成环。相同 PUT 会被缓存去重，必须等其他边变化后再试。
+    pending_topology_[id] = topology_info;
+    if (atbus_connector_) {
+      atbus_connector_->invalidate(id);
+    }
+    FWLOGWARNING("defer topology edge {:#x} -> {:#x}", id, topology_info->upstream_id());
+    return;
   }
 
-  if (action == etcd_watch_event::kDelete) {
-    // 不允许从注册表删除自己，有可能由网络抖动触发
-    if (registry && topology_info->id() != get_app_id()) {
-      registry->remove_peer(topology_info->id());
-    }
+  if (route_changes_ == nullptr) {
+    retry_pending_topology();
+  }
+}
 
-    if (atbus_connector_ && topology_info->id() != get_app_id()) {
-      atbus_connector_->remove_topology_peer(topology_info->id());
-    }
-  } else {
-    atbus::topology_data::ptr_t topology_data_ptr{};
-    if (registry || atbus_connector_) {
-      if (topology_info->has_data()) {
-        topology_data_ptr = atfw::util::memory::make_strong_rc<atbus::topology_data>();
-        topology_data_ptr->pid = topology_info->pid();
-        topology_data_ptr->hostname = topology_info->hostname();
-        for (const auto &kv : topology_info->data().label()) {
-          topology_data_ptr->labels.emplace(kv.first, kv.second);
-        }
-      }
-    }
-
-    if (registry) {
-      registry->update_peer(topology_info->id(), topology_info->upstream_id(), topology_data_ptr);
-    }
-
-    if (atbus_connector_) {
-      atbus_connector_->update_topology_peer(topology_info->id(), topology_info->upstream_id(), topology_data_ptr);
+void app::retry_pending_topology() {
+  // 成功提交可能解除前面的环，也可能在回调中改变等待表。没有进展时结束本轮。
+  for (auto iter = pending_topology_.begin(); iter != pending_topology_.end();) {
+    const auto info = iter->second;
+    if (apply_topology_peer(info)) {
+      iter = pending_topology_.begin();
+    } else {
+      ++iter;
     }
   }
 }
@@ -4347,9 +4414,7 @@ int app::setup_atbus() {
     bus_node_.reset();
     return EN_ATAPP_ERR_SETUP_ATBUS;
   }
-  if (atbus_connector_) {
-    atbus_connector_->reload();
-  }
+  invoke_connectors(&atapp_connector_impl::reload);
 
   // setup all callbacks
   bus_node_->set_on_forward_request_handle([this](const atbus::node &n, const atbus::endpoint *ep,
@@ -5803,6 +5868,15 @@ void app::app_evt_on_finally() {
   }
 }
 
+void app::invoke_connectors(void (atapp_connector_impl::*callback)()) {
+  atfw::util::nostd::scoped_lock<std::recursive_mutex> lock{connectors_lock_};
+  // 注册只向列表尾部追加。回调中新注册的连接器从下次分发开始参与，无需每帧复制列表。
+  auto iter = connectors_.begin();
+  for (auto remaining = connectors_.size(); remaining > 0; --remaining, ++iter) {
+    (iter->get()->*callback)();
+  }
+}
+
 LIBATAPP_MACRO_API void app::add_connector_inner(const std::shared_ptr<atapp_connector_impl> &connector) {
   if (!connector || check_flag(flag_t::kDestroying)) {
     return;
@@ -6041,11 +6115,12 @@ int app::send_last_command(ev_loop_t *ev_loop) {
 #ifdef ATBUS_MACRO_AUDP_V1
   if (command_connection != nullptr) {
     ret = bus_node_->send_custom_command(*command_connection, gsl::make_span(command_args), options);
-  } else
+  } else {
 #endif
-  {
     ret = bus_node_->send_custom_command(ep->get_id(), gsl::make_span(command_args), options);
+#ifdef ATBUS_MACRO_AUDP_V1
   }
+#endif
   if (ret < 0) {
     FWLOGERROR("send command failed. ret: {}", ret);
     return ret;

@@ -10,7 +10,9 @@
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <string>
 
+#include "./atapp_test_access.h"
 #include "frame/test_macros.h"
 
 CASE_TEST(atapp_message, send_message_remote) {
@@ -100,6 +102,11 @@ CASE_TEST(atapp_message, send_message_remote) {
   ++set_sequence;
 
   CASE_EXPECT_EQ(2, app1.mutable_endpoint(app2_discovery)->get_pending_message_count());
+
+  // Both sends share the same queue until the peer publishes its first topology.
+  atapp::protocol::atapp_topology_info topology;
+  app2.pack(topology);
+  atapp::test_access::put_topology_peer(app1, topology);
 
   while (received_message_count < 2 && end_time > now) {
     app1.run_noblock();

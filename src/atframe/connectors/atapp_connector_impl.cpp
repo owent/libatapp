@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <new>
+#include <string>
+#include <utility>
 
 #include "atframe/atapp.h"
 #include "atframe/connectors/atapp_endpoint.h"
@@ -72,7 +74,10 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::unbind(atapp_c
       endpoint.flags_ &= ~atapp_endpoint::kNotifyOnDrain;
     }
     if (connections.empty() && (endpoint.flags_ & atapp_endpoint::kClosing) == 0) {
-      endpoint.reset_gc_timepoint(endpoint.owner_->get_next_tick_time());
+      // 空闲检查本身触发的解绑已等满 GC 周期，不能再次推迟回收。
+      if ((endpoint.flags_ & atapp_endpoint::kRetrying) == 0 || endpoint.gc_timepoint_ > app::get_sys_now()) {
+        endpoint.reset_gc_timepoint(endpoint.owner_->get_next_tick_time());
+      }
       endpoint.add_waker(endpoint.gc_timepoint_);
     }
   }
@@ -95,12 +100,18 @@ LIBATAPP_MACRO_API_SYMBOL_HIDDEN void atapp_endpoint_bind_helper::bind(atapp_con
   atapp_endpoint::internal_accessor::touch(endpoint);
   handle.endpiont_ = &endpoint;
   endpoint.refer_connections_.insert(&handle);
+  // 任一句柄绑定成功即满足该端点的重试请求。换绑只清理新端点，解绑不恢复旧请求。
+  endpoint.flags_ &= ~atapp_endpoint::kRetryConnectorBinding;
   if (!handle.drain_on_request()) {
     endpoint.flags_ |= atapp_endpoint::kNotifyOnDrain;
   }
-  bool wake = handle.is_ready();
+  bool wake = handle.is_ready() || (handle.needs_retry_preparation() && !endpoint.pending_message_.empty());
   if (previous != nullptr) {
-    // 未就绪的句柄可能已暂停重连。换绑时在新端点订阅一次，已有队列保留原唤醒。
+    // 换绑时检查新端点的队列，不能沿用旧目标的发送许可。
+    if (handle.needs_retry_preparation()) {
+      handle.set_route_dirty(true);
+      wake = !endpoint.pending_message_.empty();
+    }
     if (!wake && handle.drain_on_request()) {
       endpoint.flags_ |= atapp_endpoint::kNotifyOnNextSend;
       wake = endpoint.pending_message_.empty();
@@ -167,8 +178,10 @@ LIBATAPP_MACRO_API void atapp_connection_handle::set_ready() noexcept {
   flags_ |= static_cast<uint32_t>(flags_t::kReady);
   flags_ &= ~static_cast<uint32_t>(flags_t::kClosing);
 
-  // reactive endpoint and call retry_pending_messages()
-  if (nullptr != endpiont_ && nullptr != connector_) {
+  // 按需准备路由的句柄仅唤醒已有队列，避免共享连接就绪时改排所有空闲端点的 GC。
+  if (nullptr != endpiont_ && nullptr != connector_ &&
+      // needs_retry_preparation() 判断是为了对未启用重试准备的handle也通过唤醒一次来触发后加入消息的补发
+      (!needs_retry_preparation() || endpiont_->get_pending_message_count() != 0)) {
     endpiont_->add_waker(connector_->get_owner()->get_next_tick_time());
   }
 }
@@ -224,6 +237,10 @@ LIBATAPP_MACRO_API gsl::string_view atapp_connector_impl::name() const noexcept 
   return "atapp::connector RTTI Unavailable";
 #endif
 }
+
+LIBATAPP_MACRO_API void atapp_connector_impl::tick() {}
+
+LIBATAPP_MACRO_API void atapp_connector_impl::reload() {}
 
 LIBATAPP_MACRO_API void atapp_connector_impl::register_protocol(const std::string &protocol_name) {
   std::string lower_name = protocol_name;
@@ -286,9 +303,11 @@ LIBATAPP_MACRO_API void atapp_connector_impl::on_receive_forward_response(
 }
 
 LIBATAPP_MACRO_API void atapp_connector_impl::on_discovery_event(etcd_discovery_action_t,
-                                                                 const etcd_discovery_node::ptr_t &) {}
+                                                                 const etcd_discovery_node::ptr_t &, bool) {}
 
 LIBATAPP_MACRO_API void atapp_connector_impl::on_pending_messages_changed(atapp_endpoint &) {}
+
+LIBATAPP_MACRO_API void atapp_connector_impl::on_prepare_send(atapp_connection_handle &) {}
 
 LIBATAPP_MACRO_API const atapp_connector_impl::protocol_set_t &atapp_connector_impl::get_support_protocols()
     const noexcept {

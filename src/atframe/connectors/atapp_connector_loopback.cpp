@@ -7,6 +7,8 @@
 #include <atframe/atapp.h>
 #include <atframe/connectors/atapp_connector_loopback.h>
 
+#include <string>
+
 LIBATAPP_MACRO_NAMESPACE_BEGIN
 
 LIBATAPP_MACRO_API atapp_connector_loopback::atapp_connector_loopback(app &owner)
@@ -135,9 +137,6 @@ LIBATAPP_MACRO_API void atapp_connector_loopback::on_receive_forward_response(
 
   owner->trigger_event_on_forward_response(sender, msg, error_code);
 }
-
-LIBATAPP_MACRO_API void atapp_connector_loopback::on_discovery_event(etcd_discovery_action_t,
-                                                                     const etcd_discovery_node::ptr_t &) {}
 
 LIBATAPP_MACRO_API int32_t atapp_connector_loopback::process(
     const atfw::util::time::time_utility::raw_time_t &max_end_timepoint, int32_t max_loop_messages) {

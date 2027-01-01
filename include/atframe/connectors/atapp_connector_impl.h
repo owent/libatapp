@@ -59,6 +59,10 @@ class atapp_connection_handle {
     kClosing = 0x01,
     kReady = 0x02,
     kDrainOnRequest = 0x04,
+    // 下次发送前需要重新选路
+    kRouteDirty = 0x08,
+    // 未就绪且存在待发消息时，需要调用 on_prepare_send()
+    kPrepareRetry = 0x10,
   };
 
   UTIL_DESIGN_PATTERN_NOCOPYABLE(atapp_connection_handle)
@@ -72,6 +76,22 @@ class atapp_connection_handle {
   LIBATAPP_MACRO_API void set_ready() noexcept;
   LIBATAPP_MACRO_API void set_unready() noexcept;
   LIBATAPP_MACRO_API bool is_ready() const noexcept;
+  ATFW_UTIL_FORCEINLINE bool route_dirty() const noexcept {
+    return (flags_ & static_cast<uint32_t>(flags_t::kRouteDirty)) != 0;
+  }
+  ATFW_UTIL_FORCEINLINE void set_route_dirty(bool value) noexcept {
+    if (value) {
+      flags_ |= static_cast<uint32_t>(flags_t::kRouteDirty);
+    } else {
+      flags_ &= ~static_cast<uint32_t>(flags_t::kRouteDirty);
+    }
+  }
+  ATFW_UTIL_FORCEINLINE void request_retry_preparation() noexcept {
+    flags_ |= static_cast<uint32_t>(flags_t::kPrepareRetry);
+  }
+  ATFW_UTIL_FORCEINLINE bool needs_retry_preparation() const noexcept {
+    return (flags_ & static_cast<uint32_t>(flags_t::kPrepareRetry)) != 0;
+  }
 
   ATFW_UTIL_FORCEINLINE void set_private_data_ptr(void *ATFW_UTIL_MACRO_NULLABLE input) noexcept {
     private_data_ptr_ = input;
@@ -194,10 +214,13 @@ class LIBATAPP_MACRO_API_SYMBOL_VISIBLE atapp_connector_impl {
 
   /**
    * @brief Called when the app dispatches a service discovery event.
+   * @param route_changed True if routing inputs may have changed, including explicit notifications.
+   *                      Other discovery data is updated even when this is false.
    * @note Do not trigger another discovery event from this callback. The app applies nested endpoint updates
    *       but skips nested notifications to all connectors, even for other endpoints.
    */
-  LIBATAPP_MACRO_API virtual void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &);
+  LIBATAPP_MACRO_API virtual void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &,
+                                                     bool route_changed = true);
 
   /**
    * @brief Called once per bound custom connector when the first message is queued or retry drains the queue.
@@ -205,6 +228,15 @@ class LIBATAPP_MACRO_API_SYMBOL_VISIBLE atapp_connector_impl {
    *       A request during connect also reports an empty queue on the first wake if no message was queued.
    */
   LIBATAPP_MACRO_API virtual void on_pending_messages_changed(atapp_endpoint &endpoint);
+
+  // Only called for invalidated routes or an opted-in pending retry, before removing a message.
+  LIBATAPP_MACRO_API virtual void on_prepare_send(atapp_connection_handle &handle);
+
+  // Called once per app tick after bus processing, including connectors without bound handles.
+  LIBATAPP_MACRO_API virtual void tick();
+
+  // Called after bus initialization and when the running app reloads its configuration.
+  LIBATAPP_MACRO_API virtual void reload();
 
   LIBATAPP_MACRO_API const protocol_set_t &get_support_protocols() const noexcept;
 

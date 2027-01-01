@@ -74,6 +74,8 @@ class etcd_discovery_node {
   LIBATAPP_MACRO_API void reset_on_destroy();
 
   LIBATAPP_MACRO_API void reset_ingress_index() const noexcept;
+  // 共享同一 discovery 的调用者可从各自上次提交的入口继续轮询。
+  ATFW_UTIL_FORCEINLINE void set_ingress_index(int32_t index) const noexcept { ingress_index_ = index; }
   LIBATAPP_MACRO_API const atapp::protocol::atapp_gateway &next_ingress_gateway() const;
   LIBATAPP_MACRO_API int32_t get_ingress_size() const;
 

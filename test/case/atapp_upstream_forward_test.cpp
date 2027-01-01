@@ -12,16 +12,17 @@
 
 #include <common/file_system.h>
 
+#include <gsl/util>
+
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <gsl/util>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "atapp_test_access.h"
+#include "./atapp_test_access.h"
 #include "frame/test_macros.h"
 #include "log/log_formatter.h"
 
@@ -209,44 +210,7 @@ struct three_node_apps {
     node3_gd.add_node(node3_discovery);
   }
 
-  void setup_topology() {
-    // Update bus node topology registries (required for mutable_connection_handle to find peers)
-    auto bus1 = node1.get_bus_node();
-    auto bus_up = upstream.get_bus_node();
-    auto bus3 = node3.get_bus_node();
-
-    if (bus_up && bus_up->get_topology_registry()) {
-      bus_up->get_topology_registry()->update_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
-      bus_up->get_topology_registry()->update_peer(node3.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-    if (bus1 && bus1->get_topology_registry()) {
-      bus1->get_topology_registry()->update_peer(upstream.get_app_id(), 0, nullptr);
-      bus1->get_topology_registry()->update_peer(node3.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-    if (bus3 && bus3->get_topology_registry()) {
-      bus3->get_topology_registry()->update_peer(upstream.get_app_id(), 0, nullptr);
-      bus3->get_topology_registry()->update_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-
-    // Also update connector-level topology (for handle-level routing)
-    auto up_connector = upstream.get_atbus_connector();
-    if (up_connector) {
-      up_connector->update_topology_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
-      up_connector->update_topology_peer(node3.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-
-    auto n1_connector = node1.get_atbus_connector();
-    if (n1_connector) {
-      n1_connector->update_topology_peer(upstream.get_app_id(), 0, nullptr);
-      n1_connector->update_topology_peer(node3.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-
-    auto n3_connector = node3.get_atbus_connector();
-    if (n3_connector) {
-      n3_connector->update_topology_peer(upstream.get_app_id(), 0, nullptr);
-      n3_connector->update_topology_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-  }
+  void setup_topology() { atapp::test_access::put_siblings(upstream, node1, node3); }
 
   void create_endpoints() {
     CASE_EXPECT_TRUE(node1.mutable_endpoint(node3_discovery));
@@ -286,14 +250,13 @@ static void check_proxy_becomes_active(bool already_ready) {
   if (!target) return;
   CASE_EXPECT_TRUE(apps.node1.get_endpoint(upstream_id) == nullptr);
 #if !defined(NDEBUG)
-  constexpr uint32_t kAtbusHandleFlagActiveConnection = 0x01;  // atbus_connection_handle_flags_t::kActiveConnection
   auto connector = apps.node1.get_atbus_connector();
   CASE_EXPECT_TRUE(connector != nullptr);
   if (!connector) return;
   CASE_EXPECT_EQ(upstream_id, atapp::test_access::proxy_bus_id(connector, target_id));
   auto before = atapp::test_access::handle_info(connector, upstream_id);
   CASE_EXPECT_EQ(1u, before.proxy_for_count);
-  CASE_EXPECT_EQ(0u, before.flags & kAtbusHandleFlagActiveConnection);
+  CASE_EXPECT_FALSE(before.active);
   // A late proxy picks up the existing connection. Exercise promotion on both sides of a ready event.
   CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, upstream_id));
   atapp::test_access::set_unready(connector, upstream_id);
@@ -316,7 +279,7 @@ static void check_proxy_becomes_active(bool already_ready) {
   }
 #if !defined(NDEBUG)
   auto after = atapp::test_access::handle_info(connector, upstream_id);
-  CASE_EXPECT_NE(0u, after.flags & kAtbusHandleFlagActiveConnection);
+  CASE_EXPECT_TRUE(after.active);
   CASE_EXPECT_EQ(1u, after.proxy_for_count);
   CASE_EXPECT_EQ(0u, after.reconnect_retry_times);
   CASE_EXPECT_TRUE(after.timer_handle.expired());
@@ -389,32 +352,8 @@ CASE_TEST(atapp_upstream_forward, upstream_wait_discovery_then_send) {
   apps.inject_discovery_without_node3();
 
   // Setup topology and endpoints for upstream connections only
-  auto bus1 = apps.node1.get_bus_node();
-  auto bus_up = apps.upstream.get_bus_node();
-  auto bus3 = apps.node3.get_bus_node();
-
-  if (bus_up && bus_up->get_topology_registry()) {
-    bus_up->get_topology_registry()->update_peer(apps.node1.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
-  if (bus1 && bus1->get_topology_registry()) {
-    bus1->get_topology_registry()->update_peer(apps.upstream.get_app_id(), 0, nullptr);
-  }
-  if (bus3 && bus3->get_topology_registry()) {
-    bus3->get_topology_registry()->update_peer(apps.upstream.get_app_id(), 0, nullptr);
-  }
-
-  auto up_connector = apps.upstream.get_atbus_connector();
-  if (up_connector) {
-    up_connector->update_topology_peer(apps.node1.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
-  auto n1_connector = apps.node1.get_atbus_connector();
-  if (n1_connector) {
-    n1_connector->update_topology_peer(apps.upstream.get_app_id(), 0, nullptr);
-  }
-  auto n3_connector = apps.node3.get_atbus_connector();
-  if (n3_connector) {
-    n3_connector->update_topology_peer(apps.upstream.get_app_id(), 0, nullptr);
-  }
+  atapp::test_access::put_parent_child(apps.upstream, apps.node1);
+  atapp::test_access::put_topology_peer(apps.node3, apps.upstream.get_app_id(), 0);
 
   CASE_EXPECT_TRUE(apps.node1.mutable_endpoint(apps.upstream_discovery));
   CASE_EXPECT_TRUE(apps.upstream.mutable_endpoint(apps.node1_discovery));
@@ -435,24 +374,7 @@ CASE_TEST(atapp_upstream_forward, upstream_wait_discovery_then_send) {
   // Phase 2: Node3 discovery arrives — inject and set up topology
   apps.inject_node3_discovery_later();
 
-  if (bus_up && bus_up->get_topology_registry()) {
-    bus_up->get_topology_registry()->update_peer(apps.node3.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
-  if (bus1 && bus1->get_topology_registry()) {
-    bus1->get_topology_registry()->update_peer(apps.node3.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
-  if (bus3 && bus3->get_topology_registry()) {
-    bus3->get_topology_registry()->update_peer(apps.node1.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
-  if (n1_connector) {
-    n1_connector->update_topology_peer(apps.node3.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
-  if (up_connector) {
-    up_connector->update_topology_peer(apps.node3.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
-  if (n3_connector) {
-    n3_connector->update_topology_peer(apps.node1.get_app_id(), apps.upstream.get_app_id(), nullptr);
-  }
+  apps.setup_topology();
 
   // Create endpoints for node3 on all nodes
   CASE_EXPECT_TRUE(apps.node1.mutable_endpoint(apps.node3_discovery));
@@ -636,24 +558,19 @@ CASE_TEST(atapp_upstream_forward, send_after_proxy_handle_removed) {
 #if !defined(NDEBUG)
 CASE_TEST(atapp_upstream_forward, ready_proxy_becomes_active) { check_proxy_becomes_active(true); }
 
-static atapp::test_access::connection_handle_debug_info exhaust_pending_retries(atapp::app &app, atbus::bus_id_t id) {
+static atapp::test_access::connection_handle_debug_info wait_for_passive_upstream(atapp::app &app, atbus::bus_id_t id) {
   const auto &connector = app.get_atbus_connector();
-  const auto limit = app.get_origin_configure().bus().reconnect_max_try_times();
-  auto state = atapp::test_access::handle_info(connector, id);
-  for (uint32_t i = 0; i < limit; ++i) {
-    CASE_EXPECT_TRUE(state.exists && !state.timer_handle.expired());
-    if (!state.exists || state.timer_handle.expired()) return state;
-    CASE_EXPECT_EQ(i + 1, state.reconnect_retry_times);
-    atapp::test_access::set_sys_now(state.reconnect_next_timepoint);
-    app.tick();
-    state = atapp::test_access::handle_info(connector, id);
-  }
+  const auto before = atapp::test_access::handle_info(connector, id);
+  atapp::test_access::set_sys_now(atapp::app::get_sys_now() + std::chrono::seconds(2));
+  app.tick();
+  const auto state = atapp::test_access::handle_info(connector, id);
   CASE_EXPECT_TRUE(state.exists && state.timer_handle.expired());
-  CASE_EXPECT_EQ(limit, state.reconnect_retry_times);
+  CASE_EXPECT_EQ(0u, state.attempts);
+  CASE_EXPECT_TRUE(before.reconnect_next_timepoint == state.reconnect_next_timepoint);
   return state;
 }
 
-static void check_pending_after_upstream_reconnect(bool exhaust_retries, bool remove_proxy_endpoint = false) {
+static void check_pending_after_upstream_reconnect(bool delay_recovery, bool remove_proxy_endpoint = false) {
   int received = 0;
   int failures = 0;
   three_node_apps apps;
@@ -674,7 +591,7 @@ static void check_pending_after_upstream_reconnect(bool exhaust_retries, bool re
   if (!connected()) return;
   apps.inject_all_discovery();
   apps.setup_topology();
-  if (exhaust_retries) {
+  if (delay_recovery) {
     // Only the target has an application endpoint. The upstream is a passive proxy.
     CASE_EXPECT_TRUE(apps.node1.mutable_endpoint(apps.node3_discovery) != nullptr);
   } else {
@@ -686,7 +603,7 @@ static void check_pending_after_upstream_reconnect(bool exhaust_retries, bool re
   auto *target = apps.node1.get_endpoint(target_id);
   CASE_EXPECT_TRUE(connector != nullptr && target != nullptr);
   if (!connector || !target) return;
-  if (!exhaust_retries) {
+  if (!delay_recovery) {
     CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, proxy_id));
   }
   CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, target_id));
@@ -731,8 +648,8 @@ static void check_pending_after_upstream_reconnect(bool exhaust_retries, bool re
     CASE_EXPECT_TRUE(target->has_connection_handle());
     CASE_EXPECT_EQ(1u, target->get_pending_message_count());
   }
-  if (exhaust_retries) {
-    const auto stopped = exhaust_pending_retries(apps.node1, proxy_id);
+  if (delay_recovery) {
+    const auto stopped = wait_for_passive_upstream(apps.node1, proxy_id);
     CASE_EXPECT_EQ(1u, stopped.proxy_for_count);
     CASE_EXPECT_EQ(proxy_id, atapp::test_access::proxy_bus_id(connector, target_id));
     CASE_EXPECT_TRUE(target->has_connection_handle());
@@ -745,10 +662,9 @@ static void check_pending_after_upstream_reconnect(bool exhaust_retries, bool re
   apps.pump_until(connected);
   CASE_EXPECT_TRUE(connected());
   CASE_EXPECT_TRUE(atapp::app::get_sys_now() < deadline);
-  // No second send is allowed to initiate a new dial.
-  CASE_EXPECT_TRUE(target->get_ready_connection_handle() != nullptr);
-  if (target->get_ready_connection_handle() == nullptr) return;
+  // No second send is needed. Dirty targets consume the passive wake on the next tick.
   apps.pump_until([&]() { return received > 0; });
+  CASE_EXPECT_TRUE(target->get_ready_connection_handle() != nullptr);
   CASE_EXPECT_TRUE(connected());
   CASE_EXPECT_TRUE(atapp::test_access::is_ready(connector, target_id));
   CASE_EXPECT_EQ(proxy_id, atapp::test_access::proxy_bus_id(connector, target_id));
@@ -768,11 +684,11 @@ CASE_TEST(atapp_upstream_forward, pending_message_survives_proxy_endpoint_remova
   check_pending_after_upstream_reconnect(false, true);
 }
 
-CASE_TEST(atapp_upstream_forward, pending_message_after_upstream_retry_exhaustion) {
+CASE_TEST(atapp_upstream_forward, pending_message_after_upstream_outage) {
   check_pending_after_upstream_reconnect(true);
 }
 
-static void check_exhausted_upstream_cleanup(bool cancel_proxy) {
+static void check_unavailable_upstream_cleanup(bool cancel_proxy) {
   three_node_apps apps;
   const bool initialized = apps.init_all();
   CASE_EXPECT_TRUE(initialized);
@@ -817,7 +733,7 @@ static void check_exhausted_upstream_cleanup(bool cancel_proxy) {
   const gsl::span<const unsigned char> payload{data, sizeof(data) - 1};
   CASE_EXPECT_EQ(0, apps.node1.send_message(target_id, 101, payload));
   CASE_EXPECT_EQ(0, apps.node1.send_message(proxy_id, 102, payload));
-  const auto stopped = exhaust_pending_retries(apps.node1, proxy_id);
+  const auto stopped = wait_for_passive_upstream(apps.node1, proxy_id);
   CASE_EXPECT_EQ(1u, stopped.proxy_for_count);
   CASE_EXPECT_TRUE(proxy->has_connection_handle());
   CASE_EXPECT_TRUE(target->has_connection_handle());
@@ -840,6 +756,9 @@ static void check_exhausted_upstream_cleanup(bool cancel_proxy) {
   atapp::test_access::set_sys_now(deadline);
   apps.node1.tick();
   CASE_EXPECT_EQ(0u, waiting->get_pending_message_count());
+  CASE_EXPECT_TRUE(errors == std::vector<int32_t>({EN_ATBUS_ERR_CLOSING, EN_ATBUS_ERR_NODE_TIMEOUT}));
+  atapp::test_access::set_sys_now(waiting->get_gc_timepoint());
+  apps.node1.tick();
   CASE_EXPECT_FALSE(waiting->has_connection_handle());
   CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, target_id));
   CASE_EXPECT_FALSE(atapp::test_access::has_handle(connector, proxy_id));
@@ -858,12 +777,12 @@ static void check_exhausted_upstream_cleanup(bool cancel_proxy) {
   CASE_EXPECT_TRUE(expired_endpoint.expired());
 }
 
-CASE_TEST(atapp_upstream_forward, exhausted_upstream_releases_cancelled_and_expired_queues) {
-  check_exhausted_upstream_cleanup(false);
+CASE_TEST(atapp_upstream_forward, unavailable_upstream_releases_cancelled_and_expired_queues) {
+  check_unavailable_upstream_cleanup(false);
 }
 
-CASE_TEST(atapp_upstream_forward, exhausted_proxy_keeps_downstream_after_local_queue_cancelled) {
-  check_exhausted_upstream_cleanup(true);
+CASE_TEST(atapp_upstream_forward, unavailable_proxy_keeps_downstream_after_local_queue_cancelled) {
+  check_unavailable_upstream_cleanup(true);
 }
 #endif
 
@@ -990,10 +909,9 @@ static void check_upstream_reconnect_then_send(bool reconnect_proxy) {
   const auto disconnected_id = reconnect_proxy ? apps.upstream.get_app_id() : apps.node3.get_app_id();
   auto n1_connector = apps.node1.get_atbus_connector();
   CASE_EXPECT_TRUE(n1_connector != nullptr);
-  if (n1_connector) {
-    CASE_MSG_INFO() << "A.4: Setting handle unready to simulate disconnect..." << '\n';
-    atapp::test_access::set_unready(n1_connector, disconnected_id);
-  }
+  CASE_EXPECT_EQ(0, apps.upstream.get_bus_node()->disconnect(apps.node1.get_app_id()));
+  CASE_EXPECT_EQ(0, apps.node1.get_bus_node()->disconnect(apps.upstream.get_app_id()));
+  CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_connector, disconnected_id));
 
   // Second message: sent while handle is unready → should go to pending queue
   char msg_data2[] = "during-reconnect-A4";
@@ -1009,30 +927,19 @@ static void check_upstream_reconnect_then_send(bool reconnect_proxy) {
     CASE_EXPECT_GT(ep_node3->get_pending_message_count(), static_cast<size_t>(0));
   }
 
-  // Only node3 has a pending message. Advance up to the final retry before exhaustion.
+  // Only node3 has demand. Reconnecting its direct upstream is owned by libatbus.
   auto restore_time =
       gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
   if (n1_connector && ep_node3) {
-    const auto limit = apps.node1.get_origin_configure().bus().reconnect_max_try_times();
-    for (uint32_t i = 1; i < limit; ++i) {
-      auto state = atapp::test_access::handle_info(n1_connector, disconnected_id);
-      CASE_EXPECT_EQ(i, state.reconnect_retry_times);
-      atapp::test_access::set_sys_now(state.reconnect_next_timepoint);
-      apps.node1.tick();
-    }
-    auto waiting = atapp::test_access::handle_info(n1_connector, disconnected_id);
-    CASE_EXPECT_TRUE(waiting.exists);
-    CASE_EXPECT_EQ(limit, waiting.reconnect_retry_times);
+    const auto waiting = wait_for_passive_upstream(apps.node1, disconnected_id);
+    CASE_EXPECT_EQ(0u, waiting.reconnect_retry_times);
     CASE_EXPECT_TRUE(ep_node3->has_connection_handle());
     CASE_EXPECT_TRUE(ep_node3->get_next_pending_message_timeout() > atapp::app::get_sys_now());
   }
 
-  // Simulate reconnect by setting the handle back to ready
-  if (n1_connector) {
-    CASE_MSG_INFO() << "A.4: Setting handle ready to simulate reconnect..." << '\n';
-    atapp::test_access::set_ready(n1_connector, disconnected_id);
-    CASE_EXPECT_TRUE(atapp::test_access::handle_info(n1_connector, disconnected_id).timer_handle.expired());
-  }
+  // Reconnect through the bus. Neither the target nor its physical upstream owns a retry timer.
+  CASE_EXPECT_EQ(0, apps.node1.get_bus_node()->connect(apps.node1.get_origin_configure().bus().proxy()));
+  CASE_EXPECT_TRUE(atapp::test_access::handle_info(n1_connector, disconnected_id).timer_handle.expired());
 
   // Pump to let pending messages be delivered via waker
   apps.pump_until([&]() { return g_upstream_test_ctx.received_message_count >= 2; });
@@ -1068,7 +975,7 @@ CASE_TEST(atapp_upstream_forward, upstream_reconnect_then_send_success) { check_
 CASE_TEST(atapp_upstream_forward, proxy_recovers_before_message_timeout) { check_upstream_reconnect_then_send(true); }
 
 #if !defined(NDEBUG)
-CASE_TEST(atapp_upstream_forward, redial_after_retry_exhaustion_with_pending_messages) {
+CASE_TEST(atapp_upstream_forward, passive_recovery_keeps_queued_messages_in_order) {
   int received = 0;
   std::vector<std::string> payloads;
   three_node_apps apps;
@@ -1105,24 +1012,28 @@ CASE_TEST(atapp_upstream_forward, redial_after_retry_exhaustion_with_pending_mes
   auto restore_time =
       gsl::finally([]() { atapp::test_access::set_sys_now(atfw::util::time::time_utility::sys_now()); });
   apps.node1.tick();
-  atapp::test_access::set_unready(connector, target_id);
+  CASE_EXPECT_EQ(0, apps.upstream.get_bus_node()->disconnect(apps.node1.get_app_id()));
+  CASE_EXPECT_EQ(0, apps.node1.get_bus_node()->disconnect(proxy_id));
   const unsigned char p1[] = "before-exhaust";
   CASE_EXPECT_EQ(0, apps.node1.send_message(target_id, 100, gsl::span<const unsigned char>{p1, sizeof(p1) - 1}));
   CASE_EXPECT_EQ(1u, ep_node3->get_pending_message_count());
 
   // The old handle can still be woken by its upstream, but has no active retry timer.
-  const auto stopped = exhaust_pending_retries(apps.node1, target_id);
+  const auto stopped = wait_for_passive_upstream(apps.node1, target_id);
   CASE_EXPECT_EQ(proxy_id, stopped.proxy_bus_id);
   CASE_EXPECT_TRUE(ep_node3->has_connection_handle());
   CASE_EXPECT_TRUE(ep_node3->get_ready_connection_handle() == nullptr);
   CASE_EXPECT_EQ(1u, ep_node3->get_pending_message_count());
 
-  // The next send must redial and deliver both the queued pending message and the new message.
+  // Additional demand must not initiate an upstream connection.
   const unsigned char p2[] = "trigger-redial";
   CASE_EXPECT_EQ(0, apps.node1.send_message(target_id, 101, gsl::span<const unsigned char>{p2, sizeof(p2) - 1}));
   CASE_EXPECT_EQ(0u, atapp::test_access::retry_times(connector, target_id));
-  CASE_EXPECT_TRUE(ep_node3->get_ready_connection_handle() != nullptr);
+  CASE_EXPECT_EQ(2u, ep_node3->get_pending_message_count());
+  CASE_EXPECT_EQ(0u, apps.node1.get_bus_node()->get_connection_timer_size());
+  CASE_EXPECT_EQ(0, apps.node1.get_bus_node()->connect(apps.node1.get_origin_configure().bus().proxy()));
   apps.pump_until([&]() { return received >= 2; });
+  CASE_EXPECT_TRUE(ep_node3->get_ready_connection_handle() != nullptr);
   CASE_EXPECT_EQ(2, received);
   if (payloads.size() == 2u) {
     CASE_EXPECT_EQ("before-exhaust", payloads[0]);
@@ -1200,11 +1111,9 @@ CASE_TEST(atapp_upstream_forward, on_start_connect_cache_avoids_handle_address_a
 #endif
 
 // ============================================================
-// A.5: upstream_retry_exceed_limit_fail
-// Handle set unready → message queued as pending → advance time past retry limits →
-// verify forward_response callback fires with error (pending message fails).
+// A.5: Pending messages time out while the physical upstream remains unavailable.
 // ============================================================
-CASE_TEST(atapp_upstream_forward, upstream_retry_exceed_limit_fail) {
+CASE_TEST(atapp_upstream_forward, pending_timeout_without_upstream_recovery) {
 #if defined(NDEBUG)
   CASE_MSG_INFO() << CASE_MSG_FCOLOR(YELLOW) << "set_sys_now() only available in Debug builds, skip" << '\n';
   return;
@@ -1250,11 +1159,10 @@ CASE_TEST(atapp_upstream_forward, upstream_retry_exceed_limit_fail) {
     // ensuring add_custom_timer computes correct delta from get_last_tick().
     apps.node1.tick();
 
-    atapp::test_access::set_unready(n1_connector, apps.node3.get_app_id());
-    // Also remove topology to set kLostTopology flag.  The timer callback checks
-    // kLostTopology FIRST and removes the handle when lost_topology_timeout (32s)
-    // is exceeded, even if on_update_endpoint re-readies it via the shared event loop.
-    n1_connector->remove_topology_peer(apps.node3.get_app_id());
+    CASE_EXPECT_EQ(0, apps.upstream.get_bus_node()->disconnect(apps.node1.get_app_id()));
+    CASE_EXPECT_EQ(0, apps.node1.get_bus_node()->disconnect(apps.upstream.get_app_id()));
+    // DELETE schedules cleanup after 32s. A physical connection cannot restore the route before PUT.
+    atapp::test_access::delete_topology_peer(apps.node1, apps.node3.get_app_id());
   }
 
   // Verify handle is unready
@@ -1280,15 +1188,7 @@ CASE_TEST(atapp_upstream_forward, upstream_retry_exceed_limit_fail) {
     CASE_EXPECT_GT(ep_node3->get_pending_message_count(), static_cast<size_t>(0));
   }
 
-  // Advance time past retry limits and message_timeout.
-  // Config: reconnect_start_interval=2s, reconnect_max_try_times=2,
-  //         lost_topology_timeout=32s, message_timeout=8s
-  // Only call tick() — no run_noblock() — to avoid shared uv_default_loop()
-  // I/O processing that triggers set_handle_ready() cascade from other apps,
-  // which resets reconnect_retry_times to 0 and prevents retry-exceed removal.
-  // tick() processes both:
-  //   step 3: process_internal_events → endpoint_waker → pending msg timeout
-  //   step 4: process_custom_timers  → connection handle timer → retry-exceed
+  // Advance the queue and cleanup clocks without allowing the shared UV loop to restore the upstream.
   auto now = atframework::atapp::app::get_sys_now();
   bool handle_removed = false;
 
@@ -1413,25 +1313,24 @@ CASE_TEST(atapp_upstream_forward, upstream_retry_timeout_downstream_cleanup) {
     return 0;
   });
 
-  // Use debug API to set handle unready (simulates upstream disconnect)
-  // test_access::set_unready also starts the reconnect timer
+  // Disconnect the physical upstream on both ends, leaving recovery to libatbus.
   auto n1_connector = apps.node1.get_atbus_connector();
   CASE_EXPECT_TRUE(n1_connector != nullptr);
   if (n1_connector) {
     // Sync jiffies timer to current time before adding connection timers
     apps.node1.tick();
 
-    atapp::test_access::set_unready(n1_connector, apps.node3.get_app_id());
-    // Also remove topology to set kLostTopology flag.
-    n1_connector->remove_topology_peer(apps.node3.get_app_id());
+    CASE_EXPECT_EQ(0, apps.upstream.get_bus_node()->disconnect(apps.node1.get_app_id()));
+    CASE_EXPECT_EQ(0, apps.node1.get_bus_node()->disconnect(apps.upstream.get_app_id()));
+    // Also remove topology to schedule handle cleanup.
+    atapp::test_access::delete_topology_peer(apps.node1, apps.node3.get_app_id());
   }
 
-  // Verify: handle exists, not ready, reconnect_retry_times incremented to 1
-  // test_access::set_unready -> set_handle_unready -> setup_reconnect_timer -> retry 0→1, timer at T+2s
+  // Losing a forwarding path does not count as a business dial.
   if (n1_connector) {
     CASE_EXPECT_TRUE(atapp::test_access::has_handle(n1_connector, apps.node3.get_app_id()));
     CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_connector, apps.node3.get_app_id()));
-    CASE_EXPECT_GE(atapp::test_access::retry_times(n1_connector, apps.node3.get_app_id()), 1);
+    CASE_EXPECT_EQ(0u, atapp::test_access::retry_times(n1_connector, apps.node3.get_app_id()));
   }
 
   auto *ep_node3 = apps.node1.get_endpoint(apps.node3.get_app_id());
@@ -1447,9 +1346,7 @@ CASE_TEST(atapp_upstream_forward, upstream_retry_timeout_downstream_cleanup) {
   uint64_t seq = 600;
   apps.node1.send_message(apps.node3.get_app_id(), 100, msg_span, &seq);
 
-  // Advance time past retry limits and message_timeout.
-  // Only call tick() — no run_noblock() — to avoid shared uv_default_loop()
-  // I/O processing that triggers set_handle_ready() cascade.
+  // Let the queue expire and topology cleanup run without pumping upstream I/O.
   auto now = atframework::atapp::app::get_sys_now();
   bool handle_removed = false;
 
@@ -1584,15 +1481,15 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_offline_pending_fail) {
                     << atapp::test_access::has_handle(n1_connector, apps.node3.get_app_id()) << '\n';
   }
 
-  // Remove topology for node3 on node1 → sets kLostTopology flag
+  // Remove node3's topology on node1 and start the cleanup timer.
   if (n1_connector) {
     // Sync jiffies timer to current time before adding connection timers
     apps.node1.tick();
 
-    n1_connector->remove_topology_peer(apps.node3.get_app_id());
+    atapp::test_access::delete_topology_peer(apps.node1, apps.node3.get_app_id());
   }
 
-  // Handle should still exist after topology removal (kLostTopology set but handle not removed yet)
+  // The handle stays alive until the topology deadline.
   if (n1_connector) {
     CASE_EXPECT_TRUE(atapp::test_access::has_handle(n1_connector, apps.node3.get_app_id()));
     CASE_EXPECT_TRUE(atapp::test_access::has_lost_topology(n1_connector, apps.node3.get_app_id()));
@@ -1604,7 +1501,8 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_offline_pending_fail) {
 
   // Now simulate the handle becoming unready (e.g., connection failure after topology loss)
   if (n1_connector) {
-    atapp::test_access::set_unready(n1_connector, apps.node3.get_app_id());
+    CASE_EXPECT_EQ(0, apps.upstream.get_bus_node()->disconnect(apps.node1.get_app_id()));
+    CASE_EXPECT_EQ(0, apps.node1.get_bus_node()->disconnect(apps.upstream.get_app_id()));
   }
 
   // Verify handle is unready
@@ -1692,7 +1590,7 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_offline_pending_fail) {
     CASE_MSG_INFO() << "A.7: last error_code=" << g_upstream_test_ctx.last_forward_response_error << '\n';
   }
 
-  // After retry exhaustion + lost_topology_timeout, handle should be removed
+  // The topology grace period has now expired.
   CASE_EXPECT_TRUE(handle_removed);
 
   // Advance time past endpoint GC timeout (default 60s) to verify endpoint cleanup
@@ -1805,23 +1703,7 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_change_new_upstream) {
       }
     }
 
-    // Bus topology registries
-    auto bus_up = upstream_app.get_bus_node();
-    auto bus1 = node1.get_bus_node();
-    auto bus3 = node3.get_bus_node();
-
-    if (bus_up && bus_up->get_topology_registry()) {
-      bus_up->get_topology_registry()->update_peer(node1.get_app_id(), upstream_app.get_app_id(), nullptr);
-      bus_up->get_topology_registry()->update_peer(node3.get_app_id(), upstream_app.get_app_id(), nullptr);
-    }
-    if (bus1 && bus1->get_topology_registry()) {
-      bus1->get_topology_registry()->update_peer(upstream_app.get_app_id(), 0, nullptr);
-      bus1->get_topology_registry()->update_peer(node3.get_app_id(), upstream_app.get_app_id(), nullptr);
-    }
-    if (bus3 && bus3->get_topology_registry()) {
-      bus3->get_topology_registry()->update_peer(upstream_app.get_app_id(), 0, nullptr);
-      bus3->get_topology_registry()->update_peer(node1.get_app_id(), upstream_app.get_app_id(), nullptr);
-    }
+    atapp::test_access::put_siblings(upstream_app, node1, node3);
 
     // Create endpoints
     CASE_EXPECT_TRUE(node1.mutable_endpoint(upstream_disc));
@@ -1830,23 +1712,6 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_change_new_upstream) {
     CASE_EXPECT_TRUE(upstream_app.mutable_endpoint(node3_disc));
     CASE_EXPECT_TRUE(node3.mutable_endpoint(node1_disc));
     CASE_EXPECT_TRUE(node3.mutable_endpoint(upstream_disc));
-
-    // Connector topologies
-    auto up_conn = upstream_app.get_atbus_connector();
-    if (up_conn) {
-      up_conn->update_topology_peer(node1.get_app_id(), upstream_app.get_app_id(), nullptr);
-      up_conn->update_topology_peer(node3.get_app_id(), upstream_app.get_app_id(), nullptr);
-    }
-    auto n1_conn = node1.get_atbus_connector();
-    if (n1_conn) {
-      n1_conn->update_topology_peer(upstream_app.get_app_id(), 0, nullptr);
-      n1_conn->update_topology_peer(node3.get_app_id(), upstream_app.get_app_id(), nullptr);
-    }
-    auto n3_conn = node3.get_atbus_connector();
-    if (n3_conn) {
-      n3_conn->update_topology_peer(upstream_app.get_app_id(), 0, nullptr);
-      n3_conn->update_topology_peer(node1.get_app_id(), upstream_app.get_app_id(), nullptr);
-    }
 
     // Wait for node3 handle to be ready on node1
     pump_phase1([&]() {
@@ -1949,23 +1814,7 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_change_new_upstream) {
   new_upstream.get_service_discovery_module()->get_global_discovery().add_node(node1_disc2);
   new_upstream.get_service_discovery_module()->get_global_discovery().add_node(node3_disc2);
 
-  // Update bus topology registries for the new upstream
-  auto bus1 = node1.get_bus_node();
-  auto bus3 = node3.get_bus_node();
-  auto bus_nu = new_upstream.get_bus_node();
-
-  if (bus1 && bus1->get_topology_registry()) {
-    bus1->get_topology_registry()->update_peer(new_upstream.get_app_id(), 0, nullptr);
-    bus1->get_topology_registry()->update_peer(node3.get_app_id(), new_upstream.get_app_id(), nullptr);
-  }
-  if (bus3 && bus3->get_topology_registry()) {
-    bus3->get_topology_registry()->update_peer(new_upstream.get_app_id(), 0, nullptr);
-    bus3->get_topology_registry()->update_peer(node1.get_app_id(), new_upstream.get_app_id(), nullptr);
-  }
-  if (bus_nu && bus_nu->get_topology_registry()) {
-    bus_nu->get_topology_registry()->update_peer(node1.get_app_id(), new_upstream.get_app_id(), nullptr);
-    bus_nu->get_topology_registry()->update_peer(node3.get_app_id(), new_upstream.get_app_id(), nullptr);
-  }
+  atapp::test_access::put_siblings(new_upstream, node1, node3);
 
   // Create endpoints for new_upstream
   CASE_EXPECT_TRUE(node1.mutable_endpoint(new_up_disc));
@@ -1973,23 +1822,7 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_change_new_upstream) {
   CASE_EXPECT_TRUE(new_upstream.mutable_endpoint(node3_disc2));
   CASE_EXPECT_TRUE(node3.mutable_endpoint(new_up_disc));
 
-  // Update connector topologies: node3 now proxied through 0x104
   auto n1_connector = node1.get_atbus_connector();
-  if (n1_connector) {
-    n1_connector->update_topology_peer(new_upstream.get_app_id(), 0, nullptr);
-    n1_connector->update_topology_peer(node3.get_app_id(), new_upstream.get_app_id(), nullptr);
-  }
-  auto n3_connector = node3.get_atbus_connector();
-  if (n3_connector) {
-    n3_connector->update_topology_peer(new_upstream.get_app_id(), 0, nullptr);
-    n3_connector->update_topology_peer(node1.get_app_id(), new_upstream.get_app_id(), nullptr);
-  }
-  auto nu_connector = new_upstream.get_atbus_connector();
-  if (nu_connector) {
-    nu_connector->update_topology_peer(node1.get_app_id(), new_upstream.get_app_id(), nullptr);
-    nu_connector->update_topology_peer(node3.get_app_id(), new_upstream.get_app_id(), nullptr);
-  }
-
   // Wait for node3 handle to be ready on node1
   pump_phase2([&]() {
     auto *ep = node1.get_endpoint(node3.get_app_id());
@@ -1998,7 +1831,7 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_change_new_upstream) {
 
   // Verify proxy changed to new_upstream(0x104)
   if (n1_connector) {
-    CASE_EXPECT_EQ(new_upstream.get_app_id(), atapp::test_access::proxy_bus_id(n1_connector, node3.get_app_id()));
+    CASE_EXPECT_TRUE(atapp::test_access::handle_info(n1_connector, node3.get_app_id()).dirty);
   }
 
   // Send second message: relayed by new_upstream(0x104), direct_source_id = 0x104
@@ -2007,6 +1840,7 @@ CASE_TEST(atapp_upstream_forward, upstream_topology_change_new_upstream) {
                                            static_cast<size_t>(strlen(msg_data2))};
   uint64_t seq2 = 801;
   CASE_EXPECT_EQ(0, node1.send_message(node3.get_app_id(), 100, msg_span2, &seq2));
+  CASE_EXPECT_EQ(new_upstream.get_app_id(), atapp::test_access::proxy_bus_id(n1_connector, node3.get_app_id()));
 
   pump_phase2([&]() { return g_upstream_test_ctx.received_message_count >= 2; });
   CASE_EXPECT_EQ(2, g_upstream_test_ctx.received_message_count);

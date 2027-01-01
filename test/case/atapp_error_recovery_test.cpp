@@ -18,16 +18,17 @@
 
 #include <common/file_system.h>
 
+#include <gsl/util>
+
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <gsl/util>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "atapp_test_access.h"
+#include "./atapp_test_access.h"
 #include "frame/test_macros.h"
 
 namespace {
@@ -105,40 +106,7 @@ static void setup_recovery_test_env(atframework::atapp::app &node1, atframework:
                                     atfw::util::memory::strong_rc_ptr<atapp::etcd_discovery_node> &n1_disc,
                                     atfw::util::memory::strong_rc_ptr<atapp::etcd_discovery_node> &proxy_disc,
                                     atfw::util::memory::strong_rc_ptr<atapp::etcd_discovery_node> &down_disc) {
-  auto bus1 = node1.get_bus_node();
-  auto bus_proxy = proxy_node.get_bus_node();
-  auto bus_down = downstream.get_bus_node();
-
-  // Update bus topology registries
-  if (bus_proxy && bus_proxy->get_topology_registry()) {
-    bus_proxy->get_topology_registry()->update_peer(node1.get_app_id(), proxy_node.get_app_id(), nullptr);
-    bus_proxy->get_topology_registry()->update_peer(downstream.get_app_id(), proxy_node.get_app_id(), nullptr);
-  }
-  if (bus1 && bus1->get_topology_registry()) {
-    bus1->get_topology_registry()->update_peer(proxy_node.get_app_id(), 0, nullptr);
-    bus1->get_topology_registry()->update_peer(downstream.get_app_id(), proxy_node.get_app_id(), nullptr);
-  }
-  if (bus_down && bus_down->get_topology_registry()) {
-    bus_down->get_topology_registry()->update_peer(proxy_node.get_app_id(), 0, nullptr);
-    bus_down->get_topology_registry()->update_peer(node1.get_app_id(), proxy_node.get_app_id(), nullptr);
-  }
-
-  // Update connector topology
-  auto proxy_conn = proxy_node.get_atbus_connector();
-  if (proxy_conn) {
-    proxy_conn->update_topology_peer(node1.get_app_id(), proxy_node.get_app_id(), nullptr);
-    proxy_conn->update_topology_peer(downstream.get_app_id(), proxy_node.get_app_id(), nullptr);
-  }
-  auto n1_conn = node1.get_atbus_connector();
-  if (n1_conn) {
-    n1_conn->update_topology_peer(proxy_node.get_app_id(), 0, nullptr);
-    n1_conn->update_topology_peer(downstream.get_app_id(), proxy_node.get_app_id(), nullptr);
-  }
-  auto down_conn = downstream.get_atbus_connector();
-  if (down_conn) {
-    down_conn->update_topology_peer(proxy_node.get_app_id(), 0, nullptr);
-    down_conn->update_topology_peer(node1.get_app_id(), proxy_node.get_app_id(), nullptr);
-  }
+  atapp::test_access::put_siblings(proxy_node, node1, downstream);
 
   // Create discovery nodes
   n1_disc = atfw::util::memory::make_strong_rc<atapp::etcd_discovery_node>();
@@ -185,11 +153,7 @@ static void setup_recovery_test_env(atframework::atapp::app &node1, atframework:
 
 // ============================================================
 // F.1: send_fail_reconnect_then_success
-// Handle marked unready (simulates on_send_forward_request NO_CONNECTION) →
-// message queued as pending → reconnect timer fires → try_direct_reconnect
-// finds bus endpoint available → set_handle_ready → pending message flushed.
-// Uses E-group 3-node peer topology (allow_direct_connection: true) so that
-// try_direct_reconnect proceeds for kSameUpstreamPeer (not early-returned).
+// A pending send revalidates an unready business handle against its still-connected physical peer.
 // ============================================================
 CASE_TEST(atapp_error_recovery, send_fail_reconnect_then_success) {
 #if defined(NDEBUG)
@@ -258,38 +222,11 @@ CASE_TEST(atapp_error_recovery, send_fail_reconnect_then_success) {
     }
   }
 
-  // Set up bus topology registries
-  auto bus1 = node1.get_bus_node();
-  auto bus2 = node2.get_bus_node();
-  auto bus_up = upstream.get_bus_node();
-  if (bus_up && bus_up->get_topology_registry()) {
-    bus_up->get_topology_registry()->update_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
-    bus_up->get_topology_registry()->update_peer(node2.get_app_id(), upstream.get_app_id(), nullptr);
-  }
-  if (bus1 && bus1->get_topology_registry()) {
-    bus1->get_topology_registry()->update_peer(upstream.get_app_id(), 0, nullptr);
-    bus1->get_topology_registry()->update_peer(node2.get_app_id(), upstream.get_app_id(), nullptr);
-  }
-  if (bus2 && bus2->get_topology_registry()) {
-    bus2->get_topology_registry()->update_peer(upstream.get_app_id(), 0, nullptr);
-    bus2->get_topology_registry()->update_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
-  }
-
-  // Set up connector topology
-  auto up_conn = upstream.get_atbus_connector();
-  if (up_conn) {
-    up_conn->update_topology_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
-    up_conn->update_topology_peer(node2.get_app_id(), upstream.get_app_id(), nullptr);
-  }
+  atapp::test_access::put_siblings(upstream, node1, node2);
   auto n1_conn = node1.get_atbus_connector();
   CASE_EXPECT_TRUE(n1_conn != nullptr);
-  if (!n1_conn) return;
-  n1_conn->update_topology_peer(upstream.get_app_id(), 0, nullptr);
-  n1_conn->update_topology_peer(node2.get_app_id(), upstream.get_app_id(), nullptr);
-  auto n2_conn = node2.get_atbus_connector();
-  if (n2_conn) {
-    n2_conn->update_topology_peer(upstream.get_app_id(), 0, nullptr);
-    n2_conn->update_topology_peer(node1.get_app_id(), upstream.get_app_id(), nullptr);
+  if (!n1_conn) {
+    return;
   }
 
   // Create endpoints
@@ -321,7 +258,6 @@ CASE_TEST(atapp_error_recovery, send_fail_reconnect_then_success) {
   }
 
   // Step 2: Force handle unready (simulates on_send_forward_request detecting NO_CONNECTION)
-  // test_access::set_unready also starts a reconnect timer at now+start_interval (2s)
   atapp::test_access::set_unready(n1_conn, node2.get_app_id());
   CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
   node1.tick();
@@ -340,9 +276,7 @@ CASE_TEST(atapp_error_recovery, send_fail_reconnect_then_success) {
     CASE_MSG_INFO() << "F.1: pending count after send=" << ep_node2->get_pending_message_count() << '\n';
   }
 
-  // Step 4: Pump until reconnect timer fires (2s) → try_direct_reconnect finds
-  // bus endpoint still available (kSameUpstreamPeer, proxy_bus_id=0) →
-  // on_start_connect_to_connected_endpoint → set_handle_ready → pending flushed
+  // Step 4: Flush the pending message through the existing connection.
   pump_apps_until([&]() { return atapp::test_access::is_ready(n1_conn, node2.get_app_id()); }, std::chrono::seconds(8),
                   upstream, node1, node2);
   CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, node2.get_app_id()));
@@ -422,7 +356,8 @@ CASE_TEST(atapp_error_recovery, proxy_ready_cascade_downstream) {
   CASE_MSG_INFO() << "F.2: downstream proxy_bus_id=0x" << std::hex << dbg_down.proxy_bus_id << std::dec << '\n';
 
   // Step 1: Make proxy unready → cascade → downstream also unready
-  atapp::test_access::set_unready(n1_conn, proxy_node.get_app_id());
+  CASE_EXPECT_EQ(0, proxy_node.get_bus_node()->disconnect(node1.get_app_id()));
+  CASE_EXPECT_EQ(0, node1.get_bus_node()->disconnect(proxy_node.get_app_id()));
   CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
   CASE_EXPECT_FALSE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
 
@@ -439,14 +374,15 @@ CASE_TEST(atapp_error_recovery, proxy_ready_cascade_downstream) {
     CASE_MSG_INFO() << "F.2: pending count before proxy ready=" << ep_down->get_pending_message_count() << '\n';
   }
 
-  // Step 3: Make proxy ready → cascade → downstream ready → pending messages flushed
-  atapp::test_access::set_ready(n1_conn, proxy_node.get_app_id());
-  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
-  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
+  CASE_EXPECT_EQ(0, node1.get_bus_node()->connect(node1.get_origin_configure().bus().proxy()));
 
   // Step 4: Pump to let waker fire and deliver pending messages
   pump_apps_until([&]() { return g_recovery_test_ctx.received_message_count >= 1; }, std::chrono::seconds(8),
                   proxy_node, node1, downstream);
+  CASE_EXPECT_TRUE(node1.get_bus_node()->is_endpoint_available(proxy_node.get_app_id()));
+  CASE_EXPECT_EQ(0, send_test_message(node1, proxy_node.get_app_id(), "check-parent"));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::is_ready(n1_conn, downstream.get_app_id()));
   CASE_EXPECT_EQ(1, g_recovery_test_ctx.received_message_count);
   if (!g_recovery_test_ctx.received_messages.empty()) {
     CASE_EXPECT_EQ("pending-msg-F2", g_recovery_test_ctx.received_messages[0]);
@@ -599,9 +535,7 @@ CASE_TEST(atapp_error_recovery, proxy_removed_downstream_closed) {
   CASE_EXPECT_TRUE(g_recovery_test_ctx.received_direct_source_ids ==
                    std::vector<atapp::app_id_t>({proxy_node.get_app_id()}));
 
-  auto lost = atfw::util::memory::make_strong_rc<atapp::protocol::atapp_topology_info>();
-  lost->set_id(proxy_node.get_app_id());
-  node1.trigger_event_on_topology_event(atapp::etcd_watch_event::kDelete, lost, atapp::etcd_data_version{});
+  atapp::test_access::delete_topology_peer(node1, proxy_node.get_app_id());
   const auto proxy = atapp::test_access::handle_info(n1_conn, proxy_node.get_app_id());
   CASE_EXPECT_TRUE(proxy.exists && !proxy.timer_handle.expired());
   if (!proxy.exists || proxy.timer_handle.expired()) return;
@@ -609,6 +543,9 @@ CASE_TEST(atapp_error_recovery, proxy_removed_downstream_closed) {
   atapp::test_access::set_sys_now(proxy.lost_topology_timeout);
   node1.tick();
   CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, proxy_node.get_app_id()));
+  CASE_EXPECT_TRUE(atapp::test_access::handle_info(n1_conn, downstream.get_app_id()).dirty);
+  atapp::test_access::set_sys_now(node1.get_endpoint(downstream.get_app_id())->get_gc_timepoint());
+  node1.tick();
   CASE_EXPECT_FALSE(atapp::test_access::has_handle(n1_conn, downstream.get_app_id()));
   CASE_EXPECT_TRUE(proxy.timer_handle.expired());
 #endif

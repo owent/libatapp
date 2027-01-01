@@ -24,6 +24,8 @@
 #include <atframe/etcdcli/etcd_watcher.h>
 #include <atframe/modules/etcd_module.h>
 
+#include <gsl/util>
+
 #include <algorithm>
 #include <list>
 #include <memory>
@@ -1309,6 +1311,18 @@ void service_discovery_module::discovery_watcher_callback_list_wrapper_t::operat
   }
   ctx_locked->data_->last_etcd_event_discovery_header_ = header;
 
+  // 同一 watch 响应中的重叠子树只处理一次，嵌套通知并入最外层。
+  std::vector<uint64_t> routes;
+  auto *owner = mod->get_app();
+  if (owner != nullptr && owner->route_changes_ == nullptr) {
+    owner->route_changes_ = &routes;
+  }
+  auto flush = gsl::finally([&] {
+    if (owner != nullptr && owner->route_changes_ == &routes) {
+      owner->flush_route_changes();
+    }
+  });
+
   bool enable_snapshot = body.snapshot && 0 != snapshot_index;
   if (enable_snapshot) {
     if (!has_insert_snapshot_index) {
@@ -1441,6 +1455,18 @@ void service_discovery_module::topology_watcher_callback_list_wrapper_t::operato
   }
   ctx_locked->data_->last_etcd_event_topology_header_ = header;
 
+  // 同一 watch 响应中的重叠子树只处理一次，嵌套通知并入最外层。
+  std::vector<uint64_t> routes;
+  auto *owner = mod->get_app();
+  if (owner != nullptr && owner->route_changes_ == nullptr) {
+    owner->route_changes_ = &routes;
+  }
+  auto flush = gsl::finally([&] {
+    if (owner != nullptr && owner->route_changes_ == &routes) {
+      owner->flush_route_changes();
+    }
+  });
+
   bool enable_snapshot = body.snapshot && 0 != snapshot_index;
   if (enable_snapshot) {
     if (!has_insert_snapshot_index) {
@@ -1515,7 +1541,14 @@ void service_discovery_module::topology_watcher_callback_list_wrapper_t::operato
   // cleanup old nodes when receive snapshot response
   if (enable_snapshot) {
     service_discovery_module::watcher_internal_access_t::cleanup_old_topology_peers(*mod, *ctx_locked, old_ids);
+  }
 
+  // 等本批 PUT、DELETE 和快照清理全部完成，再重试冲突边。路由失效仍由外层统一提交。
+  if (owner != nullptr) {
+    owner->retry_pending_topology();
+  }
+
+  if (enable_snapshot) {
     for (auto iter = mod->topology_on_snapshot_loaded_callbacks_.begin();
          iter != mod->topology_on_snapshot_loaded_callbacks_.end();) {
       auto copy_iter = iter;
@@ -1526,6 +1559,39 @@ void service_discovery_module::topology_watcher_callback_list_wrapper_t::operato
     }
   }
 }
+
+namespace {
+// discovery 对象会被原地覆盖，须在 copy_from 之前比较所有参与选路的字段。
+static bool same_route_inputs(const protocol::atapp_discovery &a, const protocol::atapp_discovery &b,
+                              const protocol::atbus_configure &bus) {
+  if (a.id() != b.id() || a.name() != b.name() || a.identity() != b.identity() || a.pid() != b.pid() ||
+      a.hostname() != b.hostname() || a.listen_size() != b.listen_size() || a.gateways_size() != b.gateways_size() ||
+      a.metadata().scope() != b.metadata().scope() || a.metadata().namespace_name() != b.metadata().namespace_name()) {
+    return false;
+  }
+  // 与端点写入总线的标签保持一致。其他元数据仍更新缓存和订阅者，无需遍历路由子树。
+  const auto label = [](const protocol::atapp_metadata &metadata, const std::string &key) {
+    auto iter = metadata.labels().find(key);
+    return iter == metadata.labels().end() ? gsl::string_view{} : gsl::string_view{iter->second};
+  };
+  for (const auto &key : bus.inherited_labels()) {
+    if (label(a.metadata(), key) != label(b.metadata(), key)) {
+      return false;
+    }
+  }
+  for (int i = 0; i < a.listen_size(); ++i) {
+    if (a.listen(i) != b.listen(i)) {
+      return false;
+    }
+  }
+  for (int i = 0; i < a.gateways_size(); ++i) {
+    if (!protobuf_equal(a.gateways(i), b.gateways(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+}  // namespace
 
 bool service_discovery_module::update_internal_watcher_event(node_info_t &node,
                                                              const etcd_discovery_node::node_version &version) {
@@ -1553,6 +1619,7 @@ bool service_discovery_module::update_internal_watcher_event(node_info_t &node,
   }
 
   bool has_event = false;
+  bool route_changed = true;
 
   if ATFW_UTIL_LIKELY_CONDITION (local_cache_by_id == local_cache_by_name) {
     if (node_action_t::kDelete == node.action) {
@@ -1593,6 +1660,8 @@ bool service_discovery_module::update_internal_watcher_event(node_info_t &node,
       }
 
       if (local_cache_by_id) {
+        route_changed = !same_route_inputs(local_cache_by_id->get_discovery_info(), node.node_discovery,
+                                           get_app()->get_origin_configure().bus());
         new_inst = local_cache_by_id;
       } else {
         new_inst = atfw::util::memory::make_strong_rc<etcd_discovery_node>();
@@ -1652,7 +1721,7 @@ bool service_discovery_module::update_internal_watcher_event(node_info_t &node,
 
       // notify all connector discovery event
       if (new_inst) {
-        get_app()->trigger_event_on_discovery_event(node.action, new_inst);
+        get_app()->dispatch_discovery_event(node.action, new_inst, route_changed);
         for (node_event_callback_list_t::iterator iter = node_event_callbacks_.begin();
              iter != node_event_callbacks_.end(); ++iter) {
           if (*iter) {

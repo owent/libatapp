@@ -12,16 +12,17 @@
 
 #include <common/file_system.h>
 
+#include <gsl/util>
+
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <gsl/util>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "atapp_test_access.h"
+#include "./atapp_test_access.h"
 #include "frame/test_macros.h"
 
 namespace {
@@ -164,28 +165,7 @@ struct downstream_two_node_apps {
     down_gd.add_node(downstream_discovery);
   }
 
-  void setup_topology() {
-    auto bus_up = upstream.get_bus_node();
-    auto bus_down = downstream.get_bus_node();
-
-    // downstream's upstream is upstream(0x301)
-    if (bus_up && bus_up->get_topology_registry()) {
-      bus_up->get_topology_registry()->update_peer(downstream.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-    if (bus_down && bus_down->get_topology_registry()) {
-      bus_down->get_topology_registry()->update_peer(upstream.get_app_id(), 0, nullptr);
-    }
-
-    auto up_connector = upstream.get_atbus_connector();
-    if (up_connector) {
-      up_connector->update_topology_peer(downstream.get_app_id(), upstream.get_app_id(), nullptr);
-    }
-
-    auto down_connector = downstream.get_atbus_connector();
-    if (down_connector) {
-      down_connector->update_topology_peer(upstream.get_app_id(), 0, nullptr);
-    }
-  }
+  void setup_topology() { atapp::test_access::put_parent_child(upstream, downstream); }
 
   void create_endpoints() {
     CASE_EXPECT_TRUE(upstream.mutable_endpoint(downstream_discovery));
@@ -518,7 +498,7 @@ CASE_TEST(atapp_downstream_send, downstream_reconnect_before_timeout) {
 
 // ============================================================
 // C.4: downstream_topology_offline_timeout_fail
-// Topology removed via remove_topology_peer → kLostTopology flag set →
+// Topology removed via remove_topology_peer → cleanup scheduled →
 // handle set unready → advance time past lost_topology_timeout →
 // handle force-removed, pending messages fail, GC cleans up endpoint.
 // (Merged from previous C.4 + C.5)
@@ -559,15 +539,15 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
     CASE_EXPECT_TRUE(atapp::test_access::has_handle(up_connector, apps.downstream.get_app_id()));
   }
 
-  // Remove topology for downstream — sets kLostTopology flag
+  // Remove downstream topology and start its cleanup timer.
   if (up_connector) {
     // Sync jiffies timer before adding connection timers
     apps.upstream.tick();
 
-    up_connector->remove_topology_peer(apps.downstream.get_app_id());
+    atapp::test_access::delete_topology_peer(apps.upstream, apps.downstream.get_app_id());
   }
 
-  // Handle should still exist with kLostTopology flag set
+  // The handle stays alive until the topology deadline.
   if (up_connector) {
     CASE_EXPECT_TRUE(atapp::test_access::has_handle(up_connector, apps.downstream.get_app_id()));
     CASE_EXPECT_TRUE(atapp::test_access::has_lost_topology(up_connector, apps.downstream.get_app_id()));
@@ -577,7 +557,8 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
 
   // Simulate handle becoming unready after topology loss
   if (up_connector) {
-    atapp::test_access::set_unready(up_connector, apps.downstream.get_app_id());
+    CASE_EXPECT_EQ(0, apps.downstream.get_bus_node()->disconnect(apps.upstream.get_app_id()));
+    CASE_EXPECT_EQ(0, apps.upstream.get_bus_node()->disconnect(apps.downstream.get_app_id()));
   }
 
   // Verify handle is unready
@@ -614,7 +595,7 @@ CASE_TEST(atapp_downstream_send, downstream_topology_offline_timeout_fail) {
 
   // Verify forward response error was triggered
   CASE_MSG_INFO() << "C.4: forward response count=" << g_downstream_test_ctx.forward_response_count << '\n';
-  CASE_EXPECT_GT(g_downstream_test_ctx.forward_response_count, 0);
+  CASE_EXPECT_EQ(1, g_downstream_test_ctx.forward_response_count);
   if (g_downstream_test_ctx.forward_response_count > 0) {
     CASE_EXPECT_EQ(EN_ATBUS_ERR_NODE_TIMEOUT, g_downstream_test_ctx.last_forward_response_error);
   }

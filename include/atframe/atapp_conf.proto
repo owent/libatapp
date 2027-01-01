@@ -266,8 +266,8 @@ message atbus_audp {
   repeated atbus_audp_permission permissions = 1;
   bool disable_send_coalesce = 2;  // False enables small-packet coalescing without an extra wait.
   double redundancy_ratio = 3;     // Zero disables proactive duplicates and XOR repair.
-  uint32 max_udp = 4;               // UDP payload bytes. Zero uses the address family's default.
-  uint32 disabled_modes = 5;        // Bit N disables registration flags=N. Zero allows all four modes.
+  uint32 max_udp = 4;              // UDP payload bytes. Zero uses the address family's default.
+  uint32 disabled_modes = 5;       // Bit N disables registration flags=N. Zero allows all four modes.
   bool combined_registration = 6;
 }
 
@@ -292,13 +292,13 @@ message atbus_configure {
   google.protobuf.Duration ping_interval = 202 [(atapp.protocol.CONFIGURE) = { default_value: "60s" }];
   google.protobuf.Duration retry_interval = 203 [(atapp.protocol.CONFIGURE) = { default_value: "3s" }];
   google.protobuf.Duration reconnect_start_interval = 204
-      [(atframework.atapp.protocol.CONFIGURE) = { default_value: "8s" }];
+      [(atframework.atapp.protocol.CONFIGURE) = { default_value: "2s" }];
   google.protobuf.Duration reconnect_max_interval = 205
       [(atframework.atapp.protocol.CONFIGURE) = { default_value: "60s" }];
-  uint32 reconnect_max_try_times = 206
-      [(atframework.atapp.protocol.CONFIGURE) = { default_value: "5", min_value: "1" }];
   google.protobuf.Duration lost_topology_timeout = 207
       [(atframework.atapp.protocol.CONFIGURE) = { default_value: "120s" }];
+  // Keep an unused proxy connection available for reuse after its last downstream detaches.
+  google.protobuf.Duration idle_proxy_timeout = 208 [(atframework.atapp.protocol.CONFIGURE) = { default_value: "5s" }];
 
   uint64 fault_tolerant = 301 [(atapp.protocol.CONFIGURE) = { default_value: "3" }];
   uint64 message_size = 302 [(atapp.protocol.CONFIGURE) = { size_mode: true }];

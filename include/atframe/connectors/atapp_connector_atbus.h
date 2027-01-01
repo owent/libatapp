@@ -7,12 +7,15 @@
 #include <nostd/nullability.h>
 #include <time/time_utility.h>
 
+#include <atbus_connection.h>
 #include <atbus_topology.h>
 #include <detail/libatbus_config.h>
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "atframe/connectors/atapp_connector_impl.h"
 
@@ -31,12 +34,15 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   struct atbus_connection_handle_data;
   using atbus_connection_handle_ptr_t = atfw::util::memory::strong_rc_ptr<atbus_connection_handle_data>;
   using handle_map_t = std::unordered_map<uint64_t, atbus_connection_handle_ptr_t>;
+  using attempt_map_t =
+      atbus::timer_desc_ls<std::string, atfw::util::memory::weak_rc_ptr<atbus_connection_handle_data>>::type;
 
  public:
   LIBATAPP_MACRO_API atapp_connector_atbus(app &owner);
   LIBATAPP_MACRO_API virtual ~atapp_connector_atbus();
   LIBATAPP_MACRO_API gsl::string_view name() const noexcept override;
-  LIBATAPP_MACRO_API void reload() noexcept;
+  LIBATAPP_MACRO_API void tick() override;
+  LIBATAPP_MACRO_API void reload() noexcept override;
   LIBATAPP_MACRO_API uint32_t get_address_type(const atbus::channel::channel_address_t &addr) const noexcept override;
   LIBATAPP_MACRO_API int32_t on_start_listen(const atbus::channel::channel_address_t &addr) override;
   LIBATAPP_MACRO_API int32_t on_start_connect(const etcd_discovery_node &discovery, atapp_endpoint &endpoint,
@@ -47,8 +53,11 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
                                                      uint64_t *msg_sequence, gsl::span<const unsigned char> data,
                                                      const atapp::protocol::atapp_metadata *metadata) override;
 
-  LIBATAPP_MACRO_API void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &) override;
+  LIBATAPP_MACRO_API void on_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &,
+                                             bool route_changed = true) override;
   LIBATAPP_MACRO_API void on_pending_messages_changed(atapp_endpoint &endpoint) override;
+
+  LIBATAPP_MACRO_API void on_prepare_send(atapp_connection_handle &handle) override;
 
   static LIBATAPP_MACRO_API bool check_address_connectable(const atbus::channel::channel_address_t &addr,
                                                            const etcd_discovery_node &discovery) noexcept;
@@ -83,6 +92,10 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
 
   struct ATFW_UTIL_SYMBOL_VISIBLE test_connection_handle_debug_info {
     bool exists = false;
+    bool active = false;
+    bool dirty = false;
+    bool dialing = false;
+    size_t attempts = 0;
     uint32_t flags = 0;
     uint32_t reconnect_retry_times = 0;
     std::chrono::system_clock::time_point pending_timer_timeout = std::chrono::system_clock::from_time_t(0);
@@ -102,7 +115,6 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   atfw::util::nostd::nonnull<atbus_connection_handle_ptr_t> mutable_connection_handle(
       atbus::bus_id_t bus_id, const atapp_connection_handle::ptr_t &handle);
 
-  static bool need_keep_handle(const atbus_connection_handle_data &handle_data) noexcept;
   bool has_downstream(const atapp_endpoint &endpoint) const noexcept;
   bool check_handle_leak(const atbus_connection_handle_ptr_t &handle, bool odd);
   void release_leaked_handle(atbus_connection_handle_ptr_t handle);
@@ -116,57 +128,45 @@ class atapp_connector_atbus : public atapp_connector_impl, public std::enable_sh
   void on_register(const atbus::node &n, const atbus::endpoint *ep, const atbus::connection *conn, int status);
 
   void set_handle_lost_topology(const atbus_connection_handle_ptr_t &handle);
-  void set_handle_waiting_discovery(const atbus_connection_handle_ptr_t &handle);
-  void resume_handle_discovery(const etcd_discovery_node &discovery);
-  void set_handle_ready(const atbus_connection_handle_ptr_t &handle, bool refresh_downstream = false);
-  void set_handle_unready(const atbus_connection_handle_ptr_t &handle, bool proxy_disconnected = false);
-  bool is_proxy_ready(atbus::bus_id_t proxy_bus_id) const noexcept;
-  void refresh_indirect_downstream(atbus::bus_id_t upstream_id, bool rebind_children);
-  bool refresh_proxy_route(const atbus_connection_handle_ptr_t &handle, bool upstream_changed);
-  void refresh_pending_route(atapp_endpoint &endpoint, atbus_connection_handle_ptr_t target, bool resume_suspended);
+  static void set_handle_ready(const atbus_connection_handle_ptr_t &handle);
+  void set_handle_unready(const atbus_connection_handle_ptr_t &handle);
+  void invalidate(uint64_t id, bool physical_ready = false);
+  void invalidate_routes(const std::vector<uint64_t> &roots, bool physical_ready = false);
+  void mark_dirty(const atbus_connection_handle_ptr_t &handle);
+  void notify_atbus_endpoint_available(const atbus_connection_handle_ptr_t &peer, bool available);
+  void finish_attempt(const atbus::connection *conn);
+  void finish_attempt(const attempt_map_t::iterator &iter);
+  struct route;
+  bool is_topology_blocked(uint64_t id) const noexcept;
+  route resolve_route(const atbus_connection_handle_data &target, atbus::topology_relation_type relation,
+                      const atbus::topology_peer::ptr_t &next);
+  void refresh_route(const atbus_connection_handle_ptr_t &target, bool initial);
+  void ensure_connection(const atbus_connection_handle_ptr_t &peer, const route &selected,
+                         atfw::util::time::time_utility::raw_time_t deadline);
+  void schedule_retry(const atbus_connection_handle_ptr_t &target, const atbus_connection_handle_ptr_t &peer,
+                      bool can_dial);
 
-  bool need_timer(const atbus_connection_handle_ptr_t &handle) const noexcept;
-  void update_timer(const atbus_connection_handle_ptr_t &handle, atfw::util::time::time_utility::raw_time_t timeout);
+  void update_timer(const atbus_connection_handle_ptr_t &handle, atfw::util::time::time_utility::raw_time_t timeout,
+                    const atbus::connection *idle_connection = nullptr);
   void remove_timer(const atbus_connection_handle_ptr_t &handle);
-
-  void ensure_reconnect_timer(const atbus_connection_handle_ptr_t &handle);
-  bool setup_reconnect_timer(atbus_connection_handle_ptr_t handle,
-                             std::chrono::system_clock::time_point previous_timeout);
-
-  int32_t try_direct_reconnect(const atbus_connection_handle_ptr_t &handle, bool should_scheduled = false);
-
-  int32_t try_connect_to(const etcd_discovery_node &discovery, const atapp_connection_handle::ptr_t &handle,
-                         bool allow_proxy, const atbus_connection_handle_data *scheduled_handle = nullptr);
-
-  int32_t on_start_connect_to_connected_endpoint(const etcd_discovery_node &discovery,
-                                                 const atapp_connection_handle::ptr_t &handle);
-
-  int32_t on_start_connect_to_same_or_other_upstream_peer(
-      const etcd_discovery_node &discovery, atbus::topology_relation_type relation,
-      const atapp_connection_handle::ptr_t &handle, const atbus::topology_registry::ptr_t &topology_registry,
-      bool allow_proxy, const atbus_connection_handle_data *scheduled_handle = nullptr);
-
-  bool bind_topology_peer(const atbus_connection_handle_ptr_t &handle, atbus::bus_id_t next_hop_id);
-
-  int32_t on_start_connect_to_proxy_by_upstream(const etcd_discovery_node &discovery,
-                                                const atapp_connection_handle::ptr_t &handle);
 
   void remove_connection_handle(const handle_map_t::iterator &iter);
   void remove_connection_handle(const atbus_connection_handle_ptr_t &handle);
-  void stop_reconnect(atbus_connection_handle_ptr_t handle);
-
-  bool try_bind_connection_handle_proxy(const atbus_connection_handle_ptr_t &target,
-                                        const atbus_connection_handle_ptr_t &proxy);
-
-  bool bind_connection_handle_proxy(const atbus_connection_handle_ptr_t &target, atbus_connection_handle_data &proxy);
-
   atbus_connection_handle_ptr_t unbind_connection_handle_proxy(atbus_connection_handle_data &target);
-  void release_idle_proxy(const atbus_connection_handle_ptr_t &proxy);
+  void release_idle_handle(const atbus_connection_handle_ptr_t &proxy, bool disconnect_proxy);
 
  private:
   handle_map_t handles_;
+  // 注册前没有对端 ID。按原始地址查找握手，按提交顺序回收超时占位。
+  attempt_map_t connecting_;
+#if !defined(NDEBUG)
+  size_t test_route_visits_ = 0;
+  size_t test_proxy_visits_ = 0;
+  size_t test_route_resolutions_ = 0;
+#endif
   atbus::topology_data::ptr_t atbus_topology_data_;
   atbus::topology_policy_rule atbus_topology_policy_rule_;
+  uint64_t route_config_hash_ = 0;
   atbus::bus_id_t last_connect_bus_id_;
   atapp_connection_handle::weak_ptr_t last_connect_handle_;
   int32_t last_connect_result_;

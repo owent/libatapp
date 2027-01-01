@@ -17,6 +17,7 @@
 
 #include <list>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -56,6 +57,7 @@ class atapp_endpoint {
   class internal_accessor {
    private:
     friend class app;
+    friend class atapp_connector_atbus;
     friend class atapp_endpoint;
     friend struct atapp_endpoint_bind_helper;
     static void cancel_waker(atapp_endpoint &endpoint);
@@ -69,13 +71,17 @@ class atapp_endpoint {
     static inline bool is_replaced(const atapp_endpoint &endpoint) noexcept {
       return (endpoint.flags_ & kReplaced) != 0;
     }
+#if !defined(NDEBUG)
     static bool is_indexed(const atapp_endpoint &endpoint) noexcept;
+#endif
     static inline void refresh_discovery(atapp_endpoint &endpoint, const etcd_discovery_node::ptr_t &discovery,
-                                         bool notified) {
-      endpoint.apply_discovery(discovery, notified);
+                                         bool notified, bool route_changed) {
+      endpoint.apply_discovery(discovery, notified, route_changed);
     }
     static bool begin_connect(atapp_endpoint &endpoint, atfw::util::time::time_utility::raw_time_t now);
     static void end_connect(atapp_endpoint &endpoint);
+    static bool routes_updating(const app &owner) noexcept;
+    static void request_connector_binding_retry(atapp_endpoint &endpoint);
   };
 
   UTIL_DESIGN_PATTERN_NOCOPYABLE(atapp_endpoint)
@@ -94,7 +100,10 @@ class atapp_endpoint {
 
   ATFW_UTIL_FORCEINLINE bool has_connection_handle() const noexcept { return !refer_connections_.empty(); }
   LIBATAPP_MACRO_API const etcd_discovery_node::ptr_t &get_discovery() const noexcept;
-  LIBATAPP_MACRO_API void update_discovery(const etcd_discovery_node::ptr_t &discovery) noexcept;
+#if !defined(NDEBUG)
+  // 测试可初始化未入索引的独立端点。业务端点的变更由 etcd watch 下发。
+  LIBATAPP_MACRO_API void test_update_discovery(const etcd_discovery_node::ptr_t &discovery);
+#endif
 
   LIBATAPP_MACRO_API void add_connection_handle(atapp_connection_handle &handle);
   LIBATAPP_MACRO_API void remove_connection_handle(atapp_connection_handle &handle);
@@ -124,8 +133,9 @@ class atapp_endpoint {
   void reset();
   inline bool is_busy() const noexcept { return (flags_ & (kClosing | kConnecting | kRetrying)) != 0; }
   void reset_gc_timepoint(atfw::util::time::time_utility::raw_time_t now);
-  void apply_discovery(const etcd_discovery_node::ptr_t &discovery, bool notified) noexcept;
+  void apply_discovery(const etcd_discovery_node::ptr_t &discovery, bool notified, bool route_changed);
   void notify_pending_messages_changed();
+  atapp_connection_handle *prepare_send();
   void cancel_pending_messages();
 
   void trigger_on_receive_forward_response(atapp_connection_handle *handle, int32_t type, uint64_t sequence,
@@ -133,21 +143,26 @@ class atapp_endpoint {
                                            const atapp::protocol::atapp_metadata *metadata);
 
  private:
-  enum flag_t : uint16_t {
-    kConnecting = 0x01,
-    kClosing = 0x02,
-    kNotifyOnNextSend = 0x04,
-    kNotifyAfterBind = 0x08,
-    kRetrying = 0x10,
-    kReplaced = 0x20,
-    kCheckEven = 0x40,
-    kCheckOdd = 0x80,
-    kCheckMask = kCheckEven | kCheckOdd,
-    // 查询或使用端点也算访问它绑定的 atbus 句柄，无需在发送路径查找 handles_。
-    kCheckHandle = 0x100,
-    // 随句柄绑定关系维护，入队通知只消费一次性订阅。
-    kNotifyOnDrain = 0x200,
-  };
+  static constexpr uint32_t kConnecting = 0x01;
+  static constexpr uint32_t kClosing = 0x02;
+  // 下一次执行完发送要通知pending message changed
+  static constexpr uint32_t kNotifyOnNextSend = 0x04;
+  // 下一次执行发送前要通知pending message changed
+  static constexpr uint32_t kNotifyAfterBind = 0x08;
+  static constexpr uint32_t kRetrying = 0x10;
+  static constexpr uint32_t kReplaced = 0x20;
+  static constexpr uint32_t kCheckEven = 0x40;
+  static constexpr uint32_t kCheckOdd = 0x80;
+  static constexpr uint32_t kCheckMask = kCheckEven | kCheckOdd;
+  // 查询或使用端点也算访问它绑定的 atbus 句柄，无需在发送路径查找 handles_。
+  static constexpr uint32_t kCheckHandle = 0x100;
+  // 随句柄绑定关系维护，入队通知只消费一次性订阅。
+  static constexpr uint32_t kNotifyOnDrain = 0x200;
+  static constexpr uint32_t kPreparing = 0x400;
+  // 无句柄时，下次补发前用已有 discovery 重新匹配入口。成功绑定任一句柄或队列排空后清除。
+  static constexpr uint32_t kRetryConnectorBinding = 0x800;
+  // 队列为空且达到 GC 期限时，通知连接器检查未就绪句柄是否可以回收。恢复就绪时取消通知。
+  static constexpr uint32_t kNotifyOnIdleTimeout = 0x1000;
   uint16_t flags_ = 0;
   app *ATFW_UTIL_MACRO_NONNULL owner_;
   atfw::util::time::time_utility::raw_time_t nearest_waker_;

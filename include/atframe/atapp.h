@@ -321,6 +321,10 @@ class app {
   LIBATAPP_MACRO_API bool is_fallback_to_atbus_connector_enabled() const noexcept;
 
   LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t get_last_tick_time() const noexcept;
+  // 帧内以本轮 tick 为准，帧外从当前应用时间起算，避免新建的期限已经过期。
+  ATFW_UTIL_FORCEINLINE atfw::util::time::time_utility::raw_time_t get_tick_or_sys_time() const noexcept {
+    return check_flag(flag_t::kInTick) ? tick_timer_.last_tick_timepoint : get_sys_now();
+  }
   LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t get_next_tick_time() const noexcept;
   LIBATAPP_MACRO_API atfw::util::time::time_utility::raw_time_t get_next_custom_timer_tick_time() const noexcept;
 
@@ -724,6 +728,7 @@ class app {
   void app_evt_on_finally();
 
   LIBATAPP_MACRO_API void add_connector_inner(const std::shared_ptr<atapp_connector_impl> &connector);
+  void invoke_connectors(void (atapp_connector_impl::*callback)());
 
   /** this function should always not be used outside atapp.cpp **/
   static void _app_setup_signal_handle(int signo);
@@ -734,9 +739,12 @@ class app {
 
   int32_t process_custom_timers();
   void check_endpoint_leaks();
+  std::chrono::system_clock::duration get_configure_idle_proxy_timeout() const noexcept;
 
   atapp_endpoint::ptr_t auto_mutable_self_endpoint();
-  atapp_endpoint::ptr_t index_endpoint(const atapp::protocol::atapp_discovery &info, bool create);
+  atapp_endpoint::ptr_t index_endpoint(const etcd_discovery_node::ptr_t &discovery, bool create,
+                                       bool route_changed = true);
+  atapp_endpoint::ptr_t update_endpoint_indexes(const atapp::protocol::atapp_discovery &info, bool create);
 
   static void parse_environment_log_categories_into(atapp::protocol::atapp_log &dst,
                                                     gsl::string_view load_environemnt_prefix,
@@ -863,6 +871,15 @@ class app {
   std::list<std::shared_ptr<atapp_connector_impl>> connectors_;
   connector_protocol_map_t connector_protocols_;
   std::shared_ptr<atapp_connector_atbus> atbus_connector_;
+  friend class atapp_connector_atbus;
+  friend class service_discovery_module;
+  std::vector<uint64_t> *route_changes_ = nullptr;
+  void flush_route_changes();
+  bool apply_topology_peer(const atfw::util::memory::strong_rc_ptr<protocol::atapp_topology_info> &info);
+  void retry_pending_topology();
+  void dispatch_discovery_event(etcd_discovery_action_t, const etcd_discovery_node::ptr_t &, bool route_changed);
+  // 只保留总线因临时成环未能应用的拓扑更新。
+  std::unordered_map<uint64_t, atfw::util::memory::strong_rc_ptr<protocol::atapp_topology_info>> pending_topology_;
   std::shared_ptr<atapp_connector_loopback> loopback_connector_;
 };
 
